@@ -4,6 +4,8 @@ package pfcp
 // PFCP main loop -- the only goroutine that touches rxTrans/txTrans and the
 // stamps kept on the transactions -- so they read those fields without locks.
 // Each call takes one clock reading (done) and queues one fixed-size record.
+// [NLlog 1207] logRx also attaches the request's netlink calls (one small
+// allocation per request, see internal/pfcplog/nl.go).
 
 import (
 	"github.com/wmnsk/go-pfcp/message"
@@ -28,6 +30,9 @@ func (s *PfcpServer) logRx(msg message.Message, pkt *ReceivePacket, deq int64, r
 		RspStart:   rx.tyRspStart,
 		RspWritten: rx.tyRspWritten,
 		Done:       pfcplog.Now(),
+	}
+	if pfcplog.NlEnabled { // [NLlog 1207] the handler's netlink calls (rule_setup .. ack_got)
+		rec.Nl, rec.NlOver = pfcplog.NlTake()
 	}
 	switch {
 	case err != nil:

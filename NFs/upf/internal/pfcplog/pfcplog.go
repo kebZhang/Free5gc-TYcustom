@@ -5,6 +5,8 @@
 // The same file, apart from srcNF, lives in both NFs/smf/internal/pfcplog and
 // NFs/upf/internal/pfcplog. It must keep compiling with Go 1.21 (the UPF is
 // built with the go1.21.8 toolchain of the official free5gc/upf:v3.4.3 image).
+// [NLlog 1207] The UPF copy also has Record.Nl/NlOver and nl.go (the "nl_n"/"nl"
+// fields of its rx lines), so the two copies are no longer identical.
 //
 // Design, same as accesslog: the hot path only copies a fixed-size Record onto
 // a buffered channel and never blocks (a full queue drops the record and counts
@@ -120,6 +122,9 @@ type Record struct {
 	SendStart, ReqWritten, RspRecv, RspDeq int64 // tx
 	ReqRecv, ReqDeq, RspStart, RspWritten  int64 // rx
 	Done                                   int64
+
+	Nl     []NlCall // [NLlog 1207] rx only: the handler's netlink calls, see nl.go
+	NlOver int      // [NLlog 1207] calls beyond nlMax that were not kept
 }
 
 var (
@@ -227,6 +232,9 @@ func appendRecord(b []byte, r *Record) []byte {
 		b = appendTime(b, "rsp_start", r.RspStart)
 		b = appendTime(b, "rsp_written", r.RspWritten)
 		b = appendTime(b, "done", r.Done)
+		if NlEnabled { // [NLlog 1207]
+			b = appendNl(b, r)
+		}
 	case RoleRxDup:
 		b = appendTime(b, "req_recv", r.ReqRecv)
 		b = appendTime(b, "req_deq", r.ReqDeq)

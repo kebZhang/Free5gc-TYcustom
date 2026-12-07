@@ -9,6 +9,7 @@ import (
 	"github.com/wmnsk/go-pfcp/ie"
 
 	"github.com/free5gc/go-upf/internal/forwarder"
+	"github.com/free5gc/go-upf/internal/pfcplog" // [NLlog 1207]
 	"github.com/free5gc/go-upf/internal/report"
 	logger_util "github.com/free5gc/util/logger"
 )
@@ -95,6 +96,9 @@ func (s *Sess) Close() []report.USAReport {
 }
 
 func (s *Sess) CreatePDR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleCreatePDR)
+	}
 	ies, err := req.CreatePDR()
 	if err != nil {
 		return err
@@ -161,6 +165,9 @@ func (s *Sess) diassociateURR(urrid uint32) []report.USAReport {
 }
 
 func (s *Sess) UpdatePDR(req *ie.IE) ([]report.USAReport, error) {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleUpdatePDR)
+	}
 	ies, err := req.UpdatePDR()
 	if err != nil {
 		return nil, err
@@ -211,6 +218,9 @@ func (s *Sess) UpdatePDR(req *ie.IE) ([]report.USAReport, error) {
 }
 
 func (s *Sess) RemovePDR(req *ie.IE) ([]report.USAReport, error) {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleRemovePDR)
+	}
 	pdrid, err := req.PDRID()
 	if err != nil {
 		return nil, err
@@ -238,6 +248,9 @@ func (s *Sess) RemovePDR(req *ie.IE) ([]report.USAReport, error) {
 }
 
 func (s *Sess) CreateFAR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleCreateFAR)
+	}
 	id, err := req.FARID()
 	if err != nil {
 		return err
@@ -252,6 +265,9 @@ func (s *Sess) CreateFAR(req *ie.IE) error {
 }
 
 func (s *Sess) UpdateFAR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleUpdateFAR)
+	}
 	id, err := req.FARID()
 	if err != nil {
 		return err
@@ -265,6 +281,9 @@ func (s *Sess) UpdateFAR(req *ie.IE) error {
 }
 
 func (s *Sess) RemoveFAR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleRemoveFAR)
+	}
 	id, err := req.FARID()
 	if err != nil {
 		return err
@@ -285,6 +304,9 @@ func (s *Sess) RemoveFAR(req *ie.IE) error {
 }
 
 func (s *Sess) CreateQER(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleCreateQER)
+	}
 	id, err := req.QERID()
 	if err != nil {
 		return err
@@ -299,6 +321,9 @@ func (s *Sess) CreateQER(req *ie.IE) error {
 }
 
 func (s *Sess) UpdateQER(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleUpdateQER)
+	}
 	id, err := req.QERID()
 	if err != nil {
 		return err
@@ -312,6 +337,9 @@ func (s *Sess) UpdateQER(req *ie.IE) error {
 }
 
 func (s *Sess) RemoveQER(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleRemoveQER)
+	}
 	id, err := req.QERID()
 	if err != nil {
 		return err
@@ -332,6 +360,9 @@ func (s *Sess) RemoveQER(req *ie.IE) error {
 }
 
 func (s *Sess) CreateURR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleCreateURR)
+	}
 	id, err := req.URRID()
 	if err != nil {
 		return err
@@ -367,6 +398,9 @@ func (s *Sess) CreateURR(req *ie.IE) error {
 }
 
 func (s *Sess) UpdateURR(req *ie.IE) ([]report.USAReport, error) {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleUpdateURR)
+	}
 	id, err := req.URRID()
 	if err != nil {
 		return nil, err
@@ -399,6 +433,9 @@ func (s *Sess) UpdateURR(req *ie.IE) ([]report.USAReport, error) {
 }
 
 func (s *Sess) RemoveURR(req *ie.IE) ([]report.USAReport, error) {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleRemoveURR)
+	}
 	id, err := req.URRID()
 	if err != nil {
 		return nil, err
@@ -423,6 +460,9 @@ func (s *Sess) RemoveURR(req *ie.IE) ([]report.USAReport, error) {
 }
 
 func (s *Sess) QueryURR(req *ie.IE) ([]report.USAReport, error) {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleQueryURR)
+	}
 	id, err := req.URRID()
 	if err != nil {
 		return nil, err
@@ -446,6 +486,9 @@ func (s *Sess) QueryURR(req *ie.IE) ([]report.USAReport, error) {
 }
 
 func (s *Sess) CreateBAR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleCreateBAR)
+	}
 	id, err := req.BARID()
 	if err != nil {
 		return err
@@ -460,6 +503,9 @@ func (s *Sess) CreateBAR(req *ie.IE) error {
 }
 
 func (s *Sess) UpdateBAR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleUpdateBAR)
+	}
 	id, err := req.BARID()
 	if err != nil {
 		return err
@@ -473,6 +519,9 @@ func (s *Sess) UpdateBAR(req *ie.IE) error {
 }
 
 func (s *Sess) RemoveBAR(req *ie.IE) error {
+	if pfcplog.NlEnabled { // [NLlog 1207] rule_setup: this rule starts being built
+		pfcplog.NlRule(pfcplog.RuleRemoveBAR)
+	}
 	id, err := req.BARID()
 	if err != nil {
 		return err

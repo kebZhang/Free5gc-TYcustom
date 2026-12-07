@@ -163,6 +163,9 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 					s.log.Debugf("rcvCh: rxtr[%s] req no need to dispatch", trID)
 					continue
 				}
+				if pfcplog.NlEnabled { // [NLlog 1207] collect this request's netlink calls; logRx takes them
+					pfcplog.NlBegin()
+				}
 				err = s.reqDispacher(msg, rcvPkt.RemoteAddr)
 				if pfcplog.Enabled { // [PFCPlog 1122]
 					s.logRx(msg, &rcvPkt, deqTime, rx, err)

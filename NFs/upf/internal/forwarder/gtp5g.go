@@ -19,6 +19,7 @@ import (
 	"github.com/free5gc/go-upf/internal/forwarder/perio"
 	"github.com/free5gc/go-upf/internal/gtpv1"
 	"github.com/free5gc/go-upf/internal/logger"
+	"github.com/free5gc/go-upf/internal/pfcplog" // [NLlog 1207]
 	"github.com/free5gc/go-upf/internal/report"
 	"github.com/free5gc/go-upf/pkg/factory"
 	logger_util "github.com/free5gc/util/logger"
@@ -107,6 +108,13 @@ func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
 		return nil, errors.Wrap(err, "open buff(netlink) server")
 	}
 	g.bsnl = bsnl
+
+	// [NLlog 1207] from here on, calls on g.client go through nlLogConn, which
+	// stamps send_start/send_end of every netlink call for the PFCP_log rx line.
+	// checkVersion already ran; bsnl keeps the plain *nl.Client it was given above.
+	if pfcplog.NlEnabled {
+		c.Client = nl.NewClient(&nlLogConn{Conn: conn}, mux)
+	}
 
 	ps, err := perio.OpenServer(wg)
 	if err != nil {
@@ -465,7 +473,12 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 	})
 
 	oid := gtp5gnl.OID{lSeid, pdrid}
-	return gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpCreatePDR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
@@ -546,7 +559,12 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, pdrid}
-	return gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpUpdatePDR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) RemovePDR(lSeid uint64, req *ie.IE) error {
@@ -555,7 +573,12 @@ func (g *Gtp5g) RemovePDR(lSeid uint64, req *ie.IE) error {
 		return errors.New("not found PDRID")
 	}
 	oid := gtp5gnl.OID{lSeid, uint64(v)}
-	return gtp5gnl.RemovePDROID(g.client, g.link.link, oid)
+	// return gtp5gnl.RemovePDROID(g.client, g.link.link, oid) // [NLlog 1207] original
+	nlErr := gtp5gnl.RemovePDROID(g.client, g.link.link, oid)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpRemovePDR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) newForwardingParameter(ies []*ie.IE) (nl.AttrList, error) {
@@ -683,7 +706,12 @@ func (g *Gtp5g) CreateFAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, farid}
-	return gtp5gnl.CreateFAROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.CreateFAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.CreateFAROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpCreateFAR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) UpdateFAR(lSeid uint64, req *ie.IE) error {
@@ -745,7 +773,12 @@ func (g *Gtp5g) UpdateFAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, farid}
-	return gtp5gnl.UpdateFAROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.UpdateFAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.UpdateFAROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpUpdateFAR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) RemoveFAR(lSeid uint64, req *ie.IE) error {
@@ -754,7 +787,12 @@ func (g *Gtp5g) RemoveFAR(lSeid uint64, req *ie.IE) error {
 		return errors.New("not found FARID")
 	}
 	oid := gtp5gnl.OID{lSeid, uint64(v)}
-	return gtp5gnl.RemoveFAROID(g.client, g.link.link, oid)
+	// return gtp5gnl.RemoveFAROID(g.client, g.link.link, oid) // [NLlog 1207] original
+	nlErr := gtp5gnl.RemoveFAROID(g.client, g.link.link, oid)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpRemoveFAR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) CreateQER(lSeid uint64, req *ie.IE) error {
@@ -890,7 +928,12 @@ func (g *Gtp5g) CreateQER(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, qerid}
-	return gtp5gnl.CreateQEROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.CreateQEROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.CreateQEROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpCreateQER, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) UpdateQER(lSeid uint64, req *ie.IE) error {
@@ -1026,7 +1069,12 @@ func (g *Gtp5g) UpdateQER(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, qerid}
-	return gtp5gnl.UpdateQEROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.UpdateQEROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.UpdateQEROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpUpdateQER, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) RemoveQER(lSeid uint64, req *ie.IE) error {
@@ -1035,7 +1083,12 @@ func (g *Gtp5g) RemoveQER(lSeid uint64, req *ie.IE) error {
 		return errors.New("not found QERID")
 	}
 	oid := gtp5gnl.OID{lSeid, uint64(v)}
-	return gtp5gnl.RemoveQEROID(g.client, g.link.link, oid)
+	// return gtp5gnl.RemoveQEROID(g.client, g.link.link, oid) // [NLlog 1207] original
+	nlErr := gtp5gnl.RemoveQEROID(g.client, g.link.link, oid)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpRemoveQER, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) newVolumeThreshold(i *ie.IE) (nl.AttrList, error) {
@@ -1198,7 +1251,12 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, uint64(urrid)}
-	return gtp5gnl.CreateURROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.CreateURROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.CreateURROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpCreateURR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) UpdateURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) {
@@ -1285,6 +1343,9 @@ func (g *Gtp5g) UpdateURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) 
 
 	oid := gtp5gnl.OID{lSeid, urrid}
 	rs, err := gtp5gnl.UpdateURROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpUpdateURR, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1329,6 +1390,9 @@ func (g *Gtp5g) RemoveURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) 
 
 	oid := gtp5gnl.OID{lSeid, uint64(v)}
 	rs, err := gtp5gnl.RemoveURROID(g.client, g.link.link, oid)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpRemoveURR, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1400,7 +1464,12 @@ func (g *Gtp5g) CreateBAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, barid}
-	return gtp5gnl.CreateBAROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.CreateBAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.CreateBAROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpCreateBAR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) UpdateBAR(lSeid uint64, req *ie.IE) error {
@@ -1442,7 +1511,12 @@ func (g *Gtp5g) UpdateBAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, barid}
-	return gtp5gnl.UpdateBAROID(g.client, g.link.link, oid, attrs)
+	// return gtp5gnl.UpdateBAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
+	nlErr := gtp5gnl.UpdateBAROID(g.client, g.link.link, oid, attrs)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpUpdateBAR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) RemoveBAR(lSeid uint64, req *ie.IE) error {
@@ -1451,7 +1525,12 @@ func (g *Gtp5g) RemoveBAR(lSeid uint64, req *ie.IE) error {
 		return errors.New("not found BARID")
 	}
 	oid := gtp5gnl.OID{lSeid, uint64(v)}
-	return gtp5gnl.RemoveBAROID(g.client, g.link.link, oid)
+	// return gtp5gnl.RemoveBAROID(g.client, g.link.link, oid) // [NLlog 1207] original
+	nlErr := gtp5gnl.RemoveBAROID(g.client, g.link.link, oid)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpRemoveBAR, nlErr)
+	}
+	return nlErr
 }
 
 func (g *Gtp5g) QueryURR(lSeid uint64, urrid uint32) ([]report.USAReport, error) {
@@ -1471,6 +1550,9 @@ func (g *Gtp5g) queryURR(lSeid uint64, urrid uint32, ps bool) ([]report.USARepor
 		c = g.psClient
 	}
 	rs, err := gtp5gnl.GetReportOID(c, g.link.link, oid)
+	if pfcplog.NlEnabled && !ps { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpGetReport, err)
+	}
 	if err != nil {
 		return nil, errors.Wrapf(err, "queryURR[%#x:%#x]", lSeid, urrid)
 	}
@@ -1529,6 +1611,9 @@ func (g *Gtp5g) queryMultiURR(lSeidUrridsMap map[uint64][]uint32, ps bool) (map[
 
 			if queryNum >= queryNumOnce {
 				rs, err := gtp5gnl.GetMultiReportsOID(c, g.link.link, oids)
+				if pfcplog.NlEnabled && !ps { // [NLlog 1207]
+					pfcplog.NlAckGot(pfcplog.OpGetMultiReports, err)
+				}
 				if err != nil {
 					return nil, errors.Wrapf(err, "queryMultiURR[%+v]", lSeidUrridsMap)
 				}
@@ -1543,6 +1628,9 @@ func (g *Gtp5g) queryMultiURR(lSeidUrridsMap map[uint64][]uint32, ps bool) (map[
 
 	if len(oids) > 0 {
 		rs, err := gtp5gnl.GetMultiReportsOID(c, g.link.link, oids)
+		if pfcplog.NlEnabled && !ps { // [NLlog 1207]
+			pfcplog.NlAckGot(pfcplog.OpGetMultiReports, err)
+		}
 		if err != nil {
 			return nil, errors.Wrapf(err, "queryMultiURR[%+v]", lSeidUrridsMap)
 		}
@@ -1588,6 +1676,9 @@ func (g *Gtp5g) HandleReport(handler report.Handler) {
 func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) {
 	oid := gtp5gnl.OID{lSeid, uint64(farid)}
 	far, err := gtp5gnl.GetFAROID(g.client, g.link.link, oid)
+	if pfcplog.NlEnabled { // [NLlog 1207]
+		pfcplog.NlAckGot(pfcplog.OpGetFAR, err)
+	}
 	if err != nil {
 		g.log.Errorf("applyAction err: %+v", err)
 		return
@@ -1611,6 +1702,9 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 		for _, pdrid := range far.PDRIDs {
 			oid := gtp5gnl.OID{lSeid, uint64(pdrid)}
 			pdr, err := gtp5gnl.GetPDROID(g.client, g.link.link, oid)
+			if pfcplog.NlEnabled { // [NLlog 1207]
+				pfcplog.NlAckGot(pfcplog.OpGetPDR, err)
+			}
 			if err != nil {
 				g.log.Warnf("applyAction GetPDROID err: %+v", err)
 				continue
@@ -1619,6 +1713,9 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 			for _, qerId := range pdr.QERID {
 				oid := gtp5gnl.OID{lSeid, uint64(qerId)}
 				q, err := gtp5gnl.GetQEROID(g.client, g.link.link, oid)
+				if pfcplog.NlEnabled { // [NLlog 1207]
+					pfcplog.NlAckGot(pfcplog.OpGetQER, err)
+				}
 				if err != nil {
 					g.log.Warnf("applyAction GetQEROID err: %+v", err)
 					continue
