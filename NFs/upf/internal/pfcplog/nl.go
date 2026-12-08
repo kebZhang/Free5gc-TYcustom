@@ -15,6 +15,13 @@ package pfcplog
 //	ack_got     the gtp5gnl function returned to the forwarder: the ACK was read
 //	            by go-nl's Mux goroutine, handed to the main loop, which ran again
 //
+// [NLbatch 1207] With the forwarder's batch mode (forwarder/nlbatch.go) one
+// sendmsg carries several netlink messages (all the rules of the request). Such
+// a call is one entry with op "Batch": n_msg = messages in the sendmsg, n_err =
+// those that failed, nl_seq = the last message's seq, and rule / rule_idx /
+// rule_setup = the first rule built since the previous sendmsg. Calls of the
+// old one-rule-per-call path have n_msg 1, and the same rule_setup as before.
+//
 // Everything here runs on the UPF's PFCP main goroutine only (NlBegin/NlTake in
 // the main loop, NlRule in the Sess methods the handlers call, NlSeq and
 // NlSendStart/NlSendEnd inside go-nl's Client.Do on g.client, NlAckGot in the
@@ -76,6 +83,7 @@ const (
 	OpGetQER
 	OpGetReport
 	OpGetMultiReports
+	OpBatch // [NLbatch 1207] one sendmsg carrying several rules (forwarder batch mode)
 )
 
 // NlCall is one netlink call. Times are UnixNano, 0 = not reached.
@@ -85,6 +93,8 @@ type NlCall struct {
 	Err     bool // the gtp5gnl function returned an error
 	RuleIdx int8 // index of the rule within the request, -1 = none
 	NlSeq   uint32
+	NMsg    uint8 // [NLbatch 1207] netlink messages in this sendmsg (1 on the old path)
+	NErr    uint8 // [NLbatch 1207] of those, how many failed
 
 	RuleSetup, SendStart, SendEnd, AckGot int64
 }
@@ -101,13 +111,18 @@ var cur struct {
 	ruleIdx int
 	ruleAt  int64
 	seq     uint32
-	calls   [nlMax]NlCall
+	// [NLbatch 1207] first rule built since the previous sendmsg (pendAt 0 = none)
+	pendRule RuleKind
+	pendIdx  int
+	pendAt   int64
+	calls    [nlMax]NlCall
 }
 
 // NlBegin starts collecting for one request; called right before reqDispacher.
 func NlBegin() {
 	cur.active, cur.open, cur.n, cur.over = true, false, 0, 0
 	cur.rule, cur.ruleIdx, cur.ruleAt, cur.seq = RuleNone, -1, 0, 0
+	cur.pendAt = 0 // [NLbatch 1207]
 }
 
 // NlRule marks the start of building one rule; first line of a Sess rule method.
@@ -116,6 +131,9 @@ func NlRule(k RuleKind) {
 		return
 	}
 	cur.rule, cur.ruleIdx, cur.ruleAt = k, cur.ruleIdx+1, Now()
+	if cur.pendAt == 0 { // [NLbatch 1207]
+		cur.pendRule, cur.pendIdx, cur.pendAt = cur.rule, cur.ruleIdx, cur.ruleAt
+	}
 }
 
 // NlSeq records the netlink sequence number go-nl's Client.Do took (just
@@ -140,7 +158,15 @@ func NlSendStart() {
 		return
 	}
 	c := &cur.calls[cur.n]
-	*c = NlCall{Rule: cur.rule, RuleIdx: int8(cur.ruleIdx), NlSeq: cur.seq, RuleSetup: cur.ruleAt}
+	// *c = NlCall{Rule: cur.rule, RuleIdx: int8(cur.ruleIdx), NlSeq: cur.seq, RuleSetup: cur.ruleAt} // [NLbatch 1207] original
+	// [NLbatch 1207] the first rule built since the last sendmsg; when none was
+	// (Mod's UpdateFAR call after its GetFAR call), the current rule as before
+	rule, idx, at := cur.rule, cur.ruleIdx, cur.ruleAt
+	if cur.pendAt != 0 {
+		rule, idx, at = cur.pendRule, cur.pendIdx, cur.pendAt
+		cur.pendAt = 0
+	}
+	*c = NlCall{Rule: rule, RuleIdx: int8(idx), NlSeq: cur.seq, RuleSetup: at}
 	cur.open = true
 	c.SendStart = Now() // last, so it is as close to the sendmsg as possible
 }
@@ -155,14 +181,36 @@ func NlSendEnd() {
 
 // NlAckGot is called right after a gtp5gnl function on the main client returned.
 func NlAckGot(op NlOp, err error) {
+	// [NLbatch 1207] one message per call on this path
+	nErr := 0
+	if err != nil {
+		nErr = 1
+	}
+	NlAckGotN(op, err, 1, nErr)
+}
+
+// NlAckGotN [NLbatch 1207] is NlAckGot for a sendmsg that carried nMsg netlink
+// messages, nErr of which failed (the forwarder's batch path).
+func NlAckGotN(op NlOp, err error, nMsg, nErr int) {
 	t := Now()
 	if !cur.active || !cur.open {
 		return
 	}
 	c := &cur.calls[cur.n]
 	c.AckGot, c.Op, c.Err = t, op, err != nil
+	c.NMsg, c.NErr = clampU8(nMsg), clampU8(nErr)
 	cur.n++
 	cur.open = false
+}
+
+func clampU8(v int) uint8 {
+	if v > 255 {
+		return 255
+	}
+	if v < 0 {
+		return 0
+	}
+	return uint8(v)
 }
 
 // NlTake ends collecting for the request and returns a copy of its calls (one
@@ -206,6 +254,10 @@ func appendNl(b []byte, r *Record) []byte {
 		b = append(b, opName(c.Op)...)
 		b = append(b, `","nl_seq":`...)
 		b = strconv.AppendUint(b, uint64(c.NlSeq), 10)
+		b = append(b, `,"n_msg":`...) // [NLbatch 1207]
+		b = strconv.AppendUint(b, uint64(c.NMsg), 10)
+		b = append(b, `,"n_err":`...)
+		b = strconv.AppendUint(b, uint64(c.NErr), 10)
 		b = appendTime(b, "rule_setup", c.RuleSetup)
 		b = appendTime(b, "send_start", c.SendStart)
 		b = appendTime(b, "send_end", c.SendEnd)
@@ -297,6 +349,8 @@ func opName(o NlOp) string {
 		return "GetReport"
 	case OpGetMultiReports:
 		return "GetMultiReports"
+	case OpBatch: // [NLbatch 1207]
+		return "Batch"
 	}
 	return ""
 }

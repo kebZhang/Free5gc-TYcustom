@@ -40,6 +40,9 @@ type Gtp5g struct {
 	bsnl     *buffnetlink.Server
 	ps       *perio.Server
 	log      *logrus.Entry
+
+	nlc   nl.Conner // [NLbatch 1207] the Conner of g.client (nlLogConn when NLlog is on); the batch path sends on it
+	batch *nlBatch  // [NLbatch 1207] non-nil between BeginBatch and EndBatch (main goroutine only)
 }
 
 func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
@@ -112,8 +115,12 @@ func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
 	// [NLlog 1207] from here on, calls on g.client go through nlLogConn, which
 	// stamps send_start/send_end of every netlink call for the PFCP_log rx line.
 	// checkVersion already ran; bsnl keeps the plain *nl.Client it was given above.
+	g.nlc = conn // [NLbatch 1207]
 	if pfcplog.NlEnabled {
-		c.Client = nl.NewClient(&nlLogConn{Conn: conn}, mux)
+		// c.Client = nl.NewClient(&nlLogConn{Conn: conn}, mux) // [NLbatch 1207] original; the wrapper is now kept in g.nlc
+		lc := &nlLogConn{Conn: conn}
+		c.Client = nl.NewClient(lc, mux)
+		g.nlc = lc
 	}
 
 	ps, err := perio.OpenServer(wg)
@@ -473,6 +480,10 @@ func (g *Gtp5g) CreatePDR(lSeid uint64, req *ie.IE) error {
 	})
 
 	oid := gtp5gnl.OID{lSeid, pdrid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpCreatePDR, gtp5gnl.CMD_ADD_PDR, syscall.NLM_F_EXCL,
+			nl.Attr{Type: gtp5gnl.PDR_ID, Value: nl.AttrU16(pdrid)}, gtp5gnl.PDR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.CreatePDROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -559,6 +570,10 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, pdrid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpUpdatePDR, gtp5gnl.CMD_ADD_PDR, syscall.NLM_F_REPLACE,
+			nl.Attr{Type: gtp5gnl.PDR_ID, Value: nl.AttrU16(pdrid)}, gtp5gnl.PDR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.UpdatePDROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -568,6 +583,7 @@ func (g *Gtp5g) UpdatePDR(lSeid uint64, req *ie.IE) error {
 }
 
 func (g *Gtp5g) RemovePDR(lSeid uint64, req *ie.IE) error {
+	_ = g.flushQueued() // [NLbatch 1207] queued rules reach the kernel first, in call order
 	v, err := req.PDRID()
 	if err != nil {
 		return errors.New("not found PDRID")
@@ -706,6 +722,10 @@ func (g *Gtp5g) CreateFAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, farid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpCreateFAR, gtp5gnl.CMD_ADD_FAR, syscall.NLM_F_EXCL,
+			nl.Attr{Type: gtp5gnl.FAR_ID, Value: nl.AttrU32(farid)}, gtp5gnl.FAR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.CreateFAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.CreateFAROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -744,7 +764,13 @@ func (g *Gtp5g) UpdateFAR(lSeid uint64, req *ie.IE) error {
 				Type:  gtp5gnl.FAR_APPLY_ACTION,
 				Value: nl.AttrU16(act.Flags),
 			})
-			g.applyAction(lSeid, int(farid), act)
+			// g.applyAction(lSeid, int(farid), act) // [NLbatch 1207] original
+			if g.batch != nil && nlBatchGetFAR { // [NLbatch 1207] GetFAR queued ahead of this UpdateFAR
+				g.applyActionQueue(lSeid, int(farid), act)
+			} else {
+				_ = g.flushQueued() // no-op unless batching with nlBatchGetFAR off
+				g.applyAction(lSeid, int(farid), act)
+			}
 		case ie.UpdateForwardingParameters:
 			xs, err := i.UpdateForwardingParameters()
 			if err != nil {
@@ -773,6 +799,10 @@ func (g *Gtp5g) UpdateFAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, farid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpUpdateFAR, gtp5gnl.CMD_ADD_FAR, syscall.NLM_F_REPLACE,
+			nl.Attr{Type: gtp5gnl.FAR_ID, Value: nl.AttrU32(farid)}, gtp5gnl.FAR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.UpdateFAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.UpdateFAROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -782,6 +812,7 @@ func (g *Gtp5g) UpdateFAR(lSeid uint64, req *ie.IE) error {
 }
 
 func (g *Gtp5g) RemoveFAR(lSeid uint64, req *ie.IE) error {
+	_ = g.flushQueued() // [NLbatch 1207] queued rules reach the kernel first, in call order
 	v, err := req.FARID()
 	if err != nil {
 		return errors.New("not found FARID")
@@ -928,6 +959,10 @@ func (g *Gtp5g) CreateQER(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, qerid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpCreateQER, gtp5gnl.CMD_ADD_QER, syscall.NLM_F_EXCL,
+			nl.Attr{Type: gtp5gnl.QER_ID, Value: nl.AttrU32(qerid)}, gtp5gnl.QER_SEID, oid, attrs)
+	}
 	// return gtp5gnl.CreateQEROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.CreateQEROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -1069,6 +1104,10 @@ func (g *Gtp5g) UpdateQER(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, qerid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpUpdateQER, gtp5gnl.CMD_ADD_QER, syscall.NLM_F_REPLACE,
+			nl.Attr{Type: gtp5gnl.QER_ID, Value: nl.AttrU32(qerid)}, gtp5gnl.QER_SEID, oid, attrs)
+	}
 	// return gtp5gnl.UpdateQEROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.UpdateQEROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -1078,6 +1117,7 @@ func (g *Gtp5g) UpdateQER(lSeid uint64, req *ie.IE) error {
 }
 
 func (g *Gtp5g) RemoveQER(lSeid uint64, req *ie.IE) error {
+	_ = g.flushQueued() // [NLbatch 1207] queued rules reach the kernel first, in call order
 	v, err := req.QERID()
 	if err != nil {
 		return errors.New("not found QERID")
@@ -1251,6 +1291,10 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, uint64(urrid)}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpCreateURR, gtp5gnl.CMD_ADD_URR, syscall.NLM_F_EXCL,
+			nl.Attr{Type: gtp5gnl.URR_ID, Value: nl.AttrU32(urrid)}, gtp5gnl.URR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.CreateURROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.CreateURROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -1260,6 +1304,7 @@ func (g *Gtp5g) CreateURR(lSeid uint64, req *ie.IE) error {
 }
 
 func (g *Gtp5g) UpdateURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) {
+	_ = g.flushQueued() // [NLbatch 1207] queued rules reach the kernel first, in call order
 	var urrid uint64
 	var attrs []nl.Attr
 	var usars []report.USAReport
@@ -1379,6 +1424,7 @@ func (g *Gtp5g) UpdateURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) 
 }
 
 func (g *Gtp5g) RemoveURR(lSeid uint64, req *ie.IE) ([]report.USAReport, error) {
+	_ = g.flushQueued() // [NLbatch 1207] queued rules reach the kernel first, in call order
 	var usars []report.USAReport
 
 	v, err := req.URRID()
@@ -1464,6 +1510,10 @@ func (g *Gtp5g) CreateBAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, barid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpCreateBAR, gtp5gnl.CMD_ADD_BAR, syscall.NLM_F_EXCL,
+			nl.Attr{Type: gtp5gnl.BAR_ID, Value: nl.AttrU8(barid)}, gtp5gnl.BAR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.CreateBAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.CreateBAROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -1511,6 +1561,10 @@ func (g *Gtp5g) UpdateBAR(lSeid uint64, req *ie.IE) error {
 	}
 
 	oid := gtp5gnl.OID{lSeid, barid}
+	if g.batch != nil { // [NLbatch 1207] queued; sent with the request's other rules as one sendmsg
+		return g.queueRule(pfcplog.OpUpdateBAR, gtp5gnl.CMD_ADD_BAR, syscall.NLM_F_REPLACE,
+			nl.Attr{Type: gtp5gnl.BAR_ID, Value: nl.AttrU8(barid)}, gtp5gnl.BAR_SEID, oid, attrs)
+	}
 	// return gtp5gnl.UpdateBAROID(g.client, g.link.link, oid, attrs) // [NLlog 1207] original
 	nlErr := gtp5gnl.UpdateBAROID(g.client, g.link.link, oid, attrs)
 	if pfcplog.NlEnabled { // [NLlog 1207]
@@ -1520,6 +1574,7 @@ func (g *Gtp5g) UpdateBAR(lSeid uint64, req *ie.IE) error {
 }
 
 func (g *Gtp5g) RemoveBAR(lSeid uint64, req *ie.IE) error {
+	_ = g.flushQueued() // [NLbatch 1207] queued rules reach the kernel first, in call order
 	v, err := req.BARID()
 	if err != nil {
 		return errors.New("not found BARID")
@@ -1542,6 +1597,9 @@ func (g *Gtp5g) psQueryURR(lSeidUrridsMap map[uint64][]uint32) (map[uint64][]rep
 }
 
 func (g *Gtp5g) queryURR(lSeid uint64, urrid uint32, ps bool) ([]report.USAReport, error) {
+	if !ps { // [NLbatch 1207] main goroutine only: queued rules reach the kernel first
+		_ = g.flushQueued()
+	}
 	var usars []report.USAReport
 
 	oid := gtp5gnl.OID{lSeid, uint64(urrid)}
@@ -1591,6 +1649,9 @@ func (g *Gtp5g) QueryMultiURR(lSeidUrridsMap map[uint64][]uint32) (map[uint64][]
 }
 
 func (g *Gtp5g) queryMultiURR(lSeidUrridsMap map[uint64][]uint32, ps bool) (map[uint64][]report.USAReport, error) {
+	if !ps { // [NLbatch 1207] main goroutine only: queued rules reach the kernel first
+		_ = g.flushQueued()
+	}
 	var oids []gtp5gnl.OID
 	var reports []gtp5gnl.USAReport
 
@@ -1679,6 +1740,12 @@ func (g *Gtp5g) applyAction(lSeid uint64, farid int, action report.ApplyAction) 
 	if pfcplog.NlEnabled { // [NLlog 1207]
 		pfcplog.NlAckGot(pfcplog.OpGetFAR, err)
 	}
+	g.applyActionDone(lSeid, action, far, err)
+}
+
+// applyActionDone [NLbatch 1207] is the rest of applyAction, given the FAR read
+// back: by applyAction itself, or from the batch reply (applyActionQueue).
+func (g *Gtp5g) applyActionDone(lSeid uint64, action report.ApplyAction, far *gtp5gnl.FAR, err error) {
 	if err != nil {
 		g.log.Errorf("applyAction err: %+v", err)
 		return

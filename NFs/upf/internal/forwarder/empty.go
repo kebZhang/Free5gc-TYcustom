@@ -77,3 +77,10 @@ func (Empty) QueryURR(uint64, uint32) ([]report.USAReport, error) {
 
 func (Empty) HandleReport(report.Handler) {
 }
+
+func (Empty) BeginBatch() { // [NLbatch 1207]
+}
+
+func (Empty) EndBatch() error { // [NLbatch 1207]
+	return nil
+}

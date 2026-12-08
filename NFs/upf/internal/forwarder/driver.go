@@ -38,6 +38,14 @@ type Driver interface {
 	RemoveBAR(uint64, *ie.IE) error
 
 	HandleReport(report.Handler)
+
+	// [NLbatch 1207] All the rule changes of one PFCP request in one netlink
+	// sendmsg (see nlbatch.go). BeginBatch: later batchable rule calls are
+	// queued and return nil at once. EndBatch: sends the queue, waits for the
+	// reply, logs per-rule errors, returns them joined, and leaves batch mode;
+	// a no-op when not batching.
+	BeginBatch()
+	EndBatch() error
 }
 
 func NewDriver(wg *sync.WaitGroup, cfg *factory.Config) (Driver, error) {

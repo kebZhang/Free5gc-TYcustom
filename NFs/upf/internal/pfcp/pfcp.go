@@ -167,6 +167,11 @@ func (s *PfcpServer) main(wg *sync.WaitGroup) {
 					pfcplog.NlBegin()
 				}
 				err = s.reqDispacher(msg, rcvPkt.RemoteAddr)
+				// [NLbatch 1207] safety net: a handler that returned between BeginBatch and
+				// EndBatch would leave rules queued; a no-op otherwise
+				if bErr := s.driver.EndBatch(); bErr != nil {
+					s.log.Errorf("netlink batch left by the handler: %+v", bErr)
+				}
 				if pfcplog.Enabled { // [PFCPlog 1122]
 					s.logRx(msg, &rcvPkt, deqTime, rx, err)
 				}

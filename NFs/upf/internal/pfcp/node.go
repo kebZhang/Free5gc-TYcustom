@@ -197,6 +197,14 @@ func (s *Sess) UpdatePDR(req *ie.IE) ([]report.USAReport, error) {
 		return nil, errors.Errorf("UpdatePDR: PDR(%#x) not found", pdrid)
 	}
 
+	if len(pdrInfo.RelatedURRIDs) > 0 {
+		// [NLbatch 1207] the URR handling below needs this update's real result:
+		// send what is queued and leave batch mode, so the call below is synchronous
+		if err1 := s.rnode.driver.EndBatch(); err1 != nil {
+			s.log.Errorf("UpdatePDR netlink batch error: %+v", err1)
+		}
+	}
+
 	err = s.rnode.driver.UpdatePDR(s.LocalID, req)
 	if err != nil {
 		return nil, err

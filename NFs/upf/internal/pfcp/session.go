@@ -48,6 +48,10 @@ func (s *PfcpServer) handleSessionEstablishmentRequest(
 	// allocate a session
 	sess := rnode.NewSess(fseid.SEID)
 
+	// [NLbatch 1207] the rules below go to gtp5g as one netlink sendmsg, at EndBatch;
+	// kernel errors of single rules are logged by the forwarder there
+	s.driver.BeginBatch()
+
 	// TODO: rollback transaction
 	for _, i := range req.CreateFAR {
 		err = sess.CreateFAR(i)
@@ -82,6 +86,11 @@ func (s *PfcpServer) handleSessionEstablishmentRequest(
 		if err != nil {
 			sess.log.Errorf("Est CreatePDR error: %+v", err)
 		}
+	}
+
+	// [NLbatch 1207] send the queued rules and wait for gtp5g, before the response is built
+	if err = s.driver.EndBatch(); err != nil {
+		sess.log.Errorf("Est netlink batch error: %+v", err)
 	}
 
 	var v4 net.IP
@@ -157,6 +166,10 @@ func (s *PfcpServer) handleSessionModificationRequest(
 		s.log.Debugf("new remote nodeid: %v\n", rnodeid)
 		s.UpdateNodeID(sess.rnode, rnodeid)
 	}
+
+	// [NLbatch 1207] batchable rule changes below go to gtp5g as one netlink sendmsg;
+	// the others (Remove*, URR) first send what is queued, then run as before
+	s.driver.BeginBatch()
 
 	for _, i := range req.CreateFAR {
 		err = sess.CreateFAR(i)
@@ -276,6 +289,11 @@ func (s *PfcpServer) handleSessionModificationRequest(
 		if len(rs) > 0 {
 			usars = append(usars, rs...)
 		}
+	}
+
+	// [NLbatch 1207] send the queued rules and wait for gtp5g, before QueryURR and the response
+	if err = s.driver.EndBatch(); err != nil {
+		sess.log.Errorf("Mod netlink batch error: %+v", err)
 	}
 
 	for _, i := range req.QueryURR {
