@@ -16,12 +16,21 @@ package forwarder
 // Every non-batchable method calls flushQueued first, so the kernel still sees
 // the rules in call order. Only the PFCP main goroutine may use this state (it
 // has no lock); the perio goroutine's psClient paths never touch it.
+//
+// [NLdirect 1207v2] (modify_plan/UPF_mainGdirectACK_plan_1207v2.md) The batch is
+// sent on main G's own genl socket g.dc, which is never registered with the go-nl
+// Mux, and recvBatch reads the replies on main G itself. Because gtp5g handles
+// generic netlink inside the sendmsg, the replies are already queued when it
+// returns, so the Mux path (64 KiB buffer + epoll ADD, the Mux goroutine reads
+// and hands the reply over a channel, main G is woken and waits for a P, epoll
+// DEL) only adds latency. Non-batchable methods still use g.client via the Mux.
 
 import (
 	stderrors "errors"
 	"fmt"
 	"runtime"
 	"syscall"
+	"time" // [NLdirect 1207v2]
 
 	"github.com/khirono/go-genl"
 	"github.com/khirono/go-nl"
@@ -34,6 +43,9 @@ import (
 const (
 	nlBatchEnabled = true // [NLbatch 1207] false = one netlink call per rule (old path)
 	nlBatchGetFAR  = true // [NLbatch 1207] false = applyAction's GetFAR stays a synchronous call
+
+	nlDirectAck     = true        // [NLdirect 1207v2] false = batch replies via the go-nl Mux (1207 path)
+	nlDirectTimeout = time.Second // [NLdirect 1207v2] SO_RCVTIMEO of main G's own netlink socket
 )
 
 type nlBatchItem struct {
@@ -129,10 +141,16 @@ func (g *Gtp5g) flushQueued() error {
 	items := g.batch.items
 	g.batch.items = nil
 
+	conn := g.nlc // [NLdirect 1207v2] 1207 path: g.client's socket, replies via the Mux
+	if g.dc != nil {
+		conn = g.dc // main G's own socket, replies read by recvBatch
+	}
+
 	var iovs []syscall.Iovec
 	for i := range items {
 		r := items[i].req
-		r.Commit(g.nlc.TakeSeq())
+		// r.Commit(g.nlc.TakeSeq()) // [NLdirect 1207v2] original
+		r.Commit(conn.TakeSeq())
 		if i < len(items)-1 {
 			r.Header.Flags &^= syscall.NLM_F_ACK
 		} else {
@@ -145,15 +163,27 @@ func (g *Gtp5g) flushQueued() error {
 	}
 	first, last := items[0].req.Header.Seq, items[len(items)-1].req.Header.Seq
 
-	_, werr := g.nlc.Writev(iovs) // the one sendmsg; nlLogConn stamps send_start/send_end
-	runtime.KeepAlive(items)      // the iovecs point into the requests
+	// _, werr := g.nlc.Writev(iovs) // [NLdirect 1207v2] original
+	_, werr := conn.Writev(iovs) // the one sendmsg; nlLogConn stamps send_start/send_end
+	runtime.KeepAlive(items)     // the iovecs point into the requests
 	if werr == nil {
 		ch := make(chan struct{})
-		werr = g.mux.PushHandlerFunc(g.nlc, g.batchHandler(items, first, last, ch))
-		if werr == nil {
-			<-ch
+		// [NLdirect 1207v2] original (1207 path, kept as the else branch below):
+		// werr = g.mux.PushHandlerFunc(g.nlc, g.batchHandler(items, first, last, ch))
+		// if werr == nil {
+		// 	<-ch
+		// }
+		// g.mux.PopHandler(g.nlc)
+		h := g.batchHandler(items, first, last, ch)
+		if g.dc != nil {
+			werr = g.recvBatch(h, ch) // [NLdirect 1207v2]
+		} else { // 1207 path
+			werr = g.mux.PushHandlerFunc(g.nlc, h)
+			if werr == nil {
+				<-ch
+			}
+			g.mux.PopHandler(g.nlc)
 		}
-		g.mux.PopHandler(g.nlc)
 	}
 
 	var errs []error
@@ -182,8 +212,9 @@ func (g *Gtp5g) flushQueued() error {
 }
 
 // batchHandler takes the replies of one batch (seq first..last) from the Mux
-// goroutine: error ACKs and GET data replies are stored on their item; the ACK
-// of the last item ends the batch. The checks mirror go-nl's Client.Handler.
+// goroutine, or from recvBatch on main G ([NLdirect 1207v2]): error ACKs and GET
+// data replies are stored on their item; the ACK of the last item ends the
+// batch. The checks mirror go-nl's Client.Handler.
 func (g *Gtp5g) batchHandler(items []nlBatchItem, first, last uint32, ch chan struct{}) func(*nl.Msg) bool {
 	var done bool
 	return func(msg *nl.Msg) bool {
@@ -214,6 +245,56 @@ func (g *Gtp5g) batchHandler(items []nlBatchItem, first, last uint32, ch chan st
 			return false
 		}
 		return true
+	}
+}
+
+// [NLdirect 1207v2] recvBatch reads one batch's replies from g.dc on the calling
+// (PFCP main) goroutine and hands each message to h, until h has seen the ACK
+// of the last message and closed ch. gtp5g handles generic netlink inside the
+// sendmsg, so the replies are already queued when this runs and the first
+// recvfrom returns at once. g.dc has SO_RCVTIMEO = nlDirectTimeout: a reply that
+// never comes ends the batch with EAGAIN instead of blocking main G for good.
+// A late reply of such a batch is read by a later batch and dropped by its
+// batchHandler (seq out of range).
+func (g *Gtp5g) recvBatch(h func(*nl.Msg) bool, ch chan struct{}) error {
+	for {
+		n, err := g.dc.Read(g.dbuf)
+		if err == syscall.EINTR { // with SO_RCVTIMEO set, a signal does not restart recvfrom
+			continue
+		}
+		if err == syscall.EAGAIN {
+			return fmt.Errorf("netlink batch recv: no reply within %v: %w", nlDirectTimeout, err)
+		}
+		if err != nil {
+			return fmt.Errorf("netlink batch recv: %w", err)
+		}
+		if n >= len(g.dbuf) {
+			return fmt.Errorf("netlink batch recv: reply fills the %d-byte buffer", len(g.dbuf))
+		}
+		b := make([]byte, n) // a GET reply's Body points into b after recvBatch returns
+		copy(b, g.dbuf[:n])
+		for off := 0; off+syscall.NLMSG_HDRLEN <= len(b); {
+			// check Len first: nl.DecodeMsg slices b[16:Len] without checking it
+			hdr, _, err := nl.DecodeHeader(b[off:])
+			if err != nil {
+				break
+			}
+			l := int(hdr.Len)
+			if l < syscall.NLMSG_HDRLEN || l > len(b)-off {
+				break // malformed: drop the rest of this datagram
+			}
+			msg, _, err := nl.DecodeMsg(b[off : off+l])
+			if err != nil {
+				break
+			}
+			h(msg)
+			off += (l + syscall.NLMSG_ALIGNTO - 1) &^ (syscall.NLMSG_ALIGNTO - 1) // NLMSG_ALIGN, as netlink_rcv_skb steps
+		}
+		select {
+		case <-ch:
+			return nil
+		default:
+		}
 	}
 }
 

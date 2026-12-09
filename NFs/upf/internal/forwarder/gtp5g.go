@@ -43,6 +43,10 @@ type Gtp5g struct {
 
 	nlc   nl.Conner // [NLbatch 1207] the Conner of g.client (nlLogConn when NLlog is on); the batch path sends on it
 	batch *nlBatch  // [NLbatch 1207] non-nil between BeginBatch and EndBatch (main goroutine only)
+
+	dconn *nl.Conn  // [NLdirect 1207v2] main G's own genl socket for the batch path; never registered with the Mux
+	dc    nl.Conner // [NLdirect 1207v2] dconn, wrapped in nlLogConn when NLlog is on; nil = batch replies via the Mux
+	dbuf  []byte    // [NLdirect 1207v2] receive buffer of dc, allocated once
 }
 
 func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
@@ -123,6 +127,30 @@ func OpenGtp5g(wg *sync.WaitGroup, addr string, mtu uint32) (*Gtp5g, error) {
 		g.nlc = lc
 	}
 
+	// [NLdirect 1207v2] main G's own generic netlink socket for the batch path
+	// (modify_plan/UPF_mainGdirectACK_plan_1207v2.md). It is not registered with the
+	// Mux: flushQueued sends the batch on it and reads the replies on main G.
+	// err1, not err: err is written by the mux.Serve goroutine above.
+	if nlDirectAck {
+		dconn, err1 := nl.Open(syscall.NETLINK_GENERIC)
+		if err1 != nil {
+			g.Close()
+			return nil, errors.Wrap(err1, "open direct netlink")
+		}
+		g.dconn = dconn
+		tv := syscall.NsecToTimeval(int64(nlDirectTimeout))
+		err1 = syscall.SetsockoptTimeval(dconn.Fd(), syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+		if err1 != nil {
+			g.Close()
+			return nil, errors.Wrap(err1, "direct netlink SO_RCVTIMEO")
+		}
+		g.dc = dconn
+		if pfcplog.NlEnabled {
+			g.dc = &nlLogConn{Conn: dconn}
+		}
+		g.dbuf = make([]byte, 64*1024)
+	}
+
 	ps, err := perio.OpenServer(wg)
 	if err != nil {
 		g.Close()
@@ -140,6 +168,9 @@ func (g *Gtp5g) Close() {
 	}
 	if g.psConn != nil {
 		g.psConn.Close()
+	}
+	if g.dconn != nil { // [NLdirect 1207v2]
+		g.dconn.Close()
 	}
 	if g.link != nil {
 		g.link.Close()
