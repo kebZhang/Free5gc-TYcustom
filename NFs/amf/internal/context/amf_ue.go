@@ -63,6 +63,7 @@ type AmfUe struct {
 	State map[models.AccessType]*fsm.State
 	/* Registration procedure related context */
 	RegistrationType5GS                uint8
+	RegistrationStart                  time.Time // [AS 1216] SCTP read time of the first initial Registration Request; zero once the Accept is sent
 	IdentityTypeUsedForRegistration    uint8
 	RegistrationRequest                *nasMessage.RegistrationRequest
 	ServingAmfChanged                  bool

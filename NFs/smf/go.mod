@@ -28,6 +28,11 @@ require (
 // it carries the HTTP_log stamps and readFrameCh capacity 0 (xnet/http2/server.go).
 replace golang.org/x/net => ../../xnet
 
+// [AS 1216] in-process autoscaler agent, standard library only
+require tycustom.local/autoscaler/agent v0.0.0
+
+replace tycustom.local/autoscaler/agent => ../../autoscaler/agent
+
 // [PFCPlog 1122] local copy of github.com/free5gc/pfcp v1.1.1 with the PFCP_log
 // stamps (receive time, first write, attempts); see pfcp/ at the repo root.
 replace github.com/free5gc/pfcp => ../../pfcp

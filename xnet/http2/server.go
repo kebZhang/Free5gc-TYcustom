@@ -484,6 +484,8 @@ func (s *Server) serveConn(c net.Conn, opts *ServeConnOpts, newf func(*serverCon
 
 	s.state.registerConn(sc)
 	defer s.state.unregisterConn(sc)
+	trackServerConn(sc) // [AS 1216] for GoAway
+	defer untrackServerConn(sc)
 
 	// The net/http package sets the write deadline from the
 	// http.Server.WriteTimeout during the TLS handshake, but then
@@ -2445,6 +2447,7 @@ type unstartedHandler struct {
 // scale with the connection's request rate.
 func (sc *serverConn) scheduleHandler(streamID uint32, rw *responseWriter, req *http.Request, handler func(http.ResponseWriter, *http.Request), trace *ServerRequestTrace) error {
 	sc.serveG.check()
+	inboundRequests.Add(1) // [AS 1216] on arrival, also for a request that has to wait for a handler
 	maxHandlers := sc.advMaxStreams
 	if sc.curHandlers < maxHandlers {
 		sc.curHandlers++
@@ -2502,6 +2505,8 @@ func (sc *serverConn) handlerDone() {
 
 // Run on its own goroutine.
 func (sc *serverConn) runHandler(rw *responseWriter, req *http.Request, handler func(http.ResponseWriter, *http.Request)) {
+	inboundActive.Add(1) // [AS 1216]
+	defer inboundActive.Add(-1)
 	defer sc.sendServeMsg(handlerDoneMsg)
 	didPanic := true
 	defer func() {

@@ -1,0 +1,65 @@
+// Command controller is the central part of the autoscaler. Every 100 ms it reads
+// the agents inside the NFs, decides about HTTP connections, GOMAXPROCS and the
+// number of instances, and carries the decisions out.
+// See modify_plan/Autoscaler_3cfg_1216.md, sections 3.1 and 5.
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+)
+
+func main() {
+	cfgPath := flag.String("config", "/etc/autoscaler/autoscaler.yaml", "config file")
+	namespace := flag.String("namespace", "free5gc", "namespace of the NFs")
+	listen := flag.String("listen", "127.0.0.1:7071", "address for POST /reset, only meant for this pod")
+	check := flag.Bool("check", false, "only check the config file and the table, then exit")
+	flag.Parse()
+
+	cfg, table, err := loadConfig(*cfgPath)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+	if *check {
+		log.Print("config ok")
+		return
+	}
+	rc, err := rest.InClusterConfig()
+	if err != nil {
+		log.Fatalf("kubernetes: %v", err)
+	}
+	api, err := kubernetes.NewForConfig(rc)
+	if err != nil {
+		log.Fatalf("kubernetes: %v", err)
+	}
+	decisions, err := openJSONLog(filepath.Join(cfg.Log.Dir, "autoscaler_decisions.txt"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	samples, err := openJSONLog(filepath.Join(cfg.Log.Dir, "autoscaler_samples.txt"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	c := newController(cfg, table, &kube{api: api, ns: *namespace}, decisions, samples)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /reset", c.serveReset)
+	go func() { log.Fatal(http.ListenAndServe(*listen, mux)) }()
+
+	log.Printf("started: mode=%s, window %d ms, logs in %s", cfg.Mode, cfg.Sampling.IntervalMs, cfg.Log.Dir)
+	c.run(ctx)
+	decisions.flush()
+	samples.flush()
+	log.Print("stopped")
+}

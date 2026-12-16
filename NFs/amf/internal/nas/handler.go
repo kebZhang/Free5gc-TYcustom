@@ -13,7 +13,9 @@ import (
 	"github.com/free5gc/nas"
 	"github.com/free5gc/nas/nasConvert"
 	"github.com/free5gc/nas/nasMessage"
+	"github.com/free5gc/openapi/models" // [AS 1216]
 	nas_metrics "github.com/free5gc/util/metrics/nas"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 func HandleNAS(ranUe *amf_context.RanUe, procedureCode int64, nasPdu []byte, initialMessage bool, recvTime time.Time) {
@@ -98,6 +100,9 @@ func HandleNAS(ranUe *amf_context.RanUe, procedureCode int64, nasPdu []byte, ini
 	if accesslog.Enabled {
 		logUplinkNAS(ranUe, msg, tr, recvTime)
 	}
+	if agent.Enabled {
+		markRegistrationStart(ranUe, msg, recvTime)
+	}
 
 	ranUe.AmfUe.NasPduValue = nasPdu
 	ranUe.AmfUe.MacFailed = !integrityProtected
@@ -112,6 +117,24 @@ func HandleNAS(ranUe *amf_context.RanUe, procedureCode int64, nasPdu []byte, ini
 	if errDispatch := Dispatch(ranUe.AmfUe, ranUe.Ran.AnType, procedureCode, msg); errDispatch != nil {
 		ranUe.AmfUe.NASLog.Errorf("Handle NAS Error: %v", errDispatch)
 		isNasMsgRcv = false
+	}
+}
+
+// markRegistrationStart [AS 1216] notes when an initial registration began, for
+// the end-to-end latency the autoscaler watches. It ends in
+// gmm/message.SendRegistrationAccept. These are the first and the last line of
+// AMF_log of the same UE, but this works with the log off too. A retransmitted
+// request keeps the first start. 3GPP access only.
+func markRegistrationStart(ranUe *amf_context.RanUe, msg *nas.Message, recvTime time.Time) {
+	if recvTime.IsZero() || ranUe.Ran.AnType != models.AccessType__3_GPP_ACCESS ||
+		msg.GmmMessage == nil || msg.GmmMessage.RegistrationRequest == nil {
+		return
+	}
+	ue := ranUe.AmfUe
+	if ue.RegistrationStart.IsZero() &&
+		msg.GmmMessage.RegistrationRequest.GetRegistrationType5GS() == nasMessage.RegistrationType5GSInitialRegistration {
+		ue.RegistrationStart = recvTime
+		agent.EventStarted("registration")
 	}
 }
 

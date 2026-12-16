@@ -8,6 +8,7 @@ import (
 	"github.com/free5gc/ausf/internal/logger"
 	"github.com/free5gc/ausf/pkg/factory"
 	"github.com/free5gc/openapi/models"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 func InitAusfContext(context *AUSFContext) {
@@ -51,6 +52,13 @@ func InitAusfContext(context *AUSFContext) {
 	}
 
 	context.Url = string(context.UriScheme) + "://" + context.RegisterIPv4 + ":" + strconv.Itoa(context.SBIPort)
+	// [AS 1216] The AMF sends the confirmation to the address in the link of the
+	// first reply. The context it needs is only in this process, so with more than
+	// one AUSF instance behind the Service name the link has to name this pod.
+	context.PodUrl = context.Url
+	if ip := agent.PodIP(); agent.Enabled && ip != "" && context.BindingIPv4 == "0.0.0.0" {
+		context.PodUrl = string(context.UriScheme) + "://" + ip + ":" + strconv.Itoa(context.SBIPort)
+	}
 	context.PlmnList = append(context.PlmnList, configuration.PlmnSupportList...)
 
 	// context.NfService

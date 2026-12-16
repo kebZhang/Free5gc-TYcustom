@@ -10,12 +10,13 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"strings"
-	"sync"
-	"sync/atomic"
+	// "sync"        // [AS 1216] only nextSlot and its cursors used these two
+	// "sync/atomic" // [AS 1216]
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http2"
+	"tycustom.local/autoscaler/agent"
 )
 
 // maxSniffBody caps how many bytes of a request body we will read to extract a
@@ -116,7 +117,15 @@ const (
 // readFrameCh capacity of 0, but turns accesslog.Enabled back to true in every
 // instrumented NF (SMF included from then on), so each request carries the
 // full stamp set again.
-const connsPerPeer = 1 // [conn1 1207] was 8 ([conn8 1124], commit 1c6592f); set back to 8 to restore
+//
+// [AS 1216] No longer a constant. The number of slots in use is kept per peer by
+// the autoscaler agent (agent.Peer), starts at 1 and is changed at run time by
+// the controller (http_conn.* in autoscaler/config/autoscaler.yaml). The pool
+// below has agent.MaxConns slots from the start; a slot dials on its first
+// request, so the unused ones cost nothing. For a fixed number again: set
+// agent.Enabled to false (always 1), or http_conn.enabled: false with
+// http_conn.initial: N in the config file.
+// const connsPerPeer = 1 // [conn1 1207] was 8 ([conn8 1124], commit 1c6592f)
 
 // loggingRoundTripper wraps separate HTTP/2 transports for https (h2) and
 // cleartext (h2c), choosing per request by URL scheme exactly like
@@ -126,8 +135,8 @@ type loggingRoundTripper struct {
 	// One slot per connection to each peer. Every element is a SEPARATE
 	// http2.Transport with its own pool, which is what makes them distinct TCP
 	// connections rather than one shared one.
-	tls   [connsPerPeer]http.RoundTripper // h2 over TLS  (https)
-	clear [connsPerPeer]http.RoundTripper // h2c cleartext (http)
+	tls   [agent.MaxConns]http.RoundTripper // h2 over TLS  (https)
+	clear [agent.MaxConns]http.RoundTripper // h2c cleartext (http)
 
 	// One round-robin cursor PER PEER, keyed by the peer's "host:port" -- the
 	// same granularity the connection pool uses (client_conn_pool.go keys its
@@ -158,31 +167,36 @@ type loggingRoundTripper struct {
 	// and a lookup, no mutex -- then one atomic add on that peer's own cursor.
 	// The hot path stays lock-free, and peers no longer contend on a single
 	// counter's cache line the way one global cursor made them.
-	tlsNext   sync.Map // map[string]*atomic.Uint64, keyed by host:port
-	clearNext sync.Map // map[string]*atomic.Uint64, keyed by host:port
+	//
+	// [AS 1216] The cursor now sits in agent.Peer, next to the number of slots it
+	// runs over: same keying, same sync.Map, same cost.
+	// tlsNext   sync.Map // map[string]*atomic.Uint64, keyed by host:port
+	// clearNext sync.Map // map[string]*atomic.Uint64, keyed by host:port
 }
 
-// nextSlot returns the round-robin slot for one peer and advances that peer's
-// own cursor. cursors is the map for the scheme in use; host is the peer's
-// "host:port" as it appears in the request URL.
+// [AS 1216] replaced by agent.PeerFor(host).NextSlot(), see RoundTrip:
 //
-// Add returns the value AFTER incrementing, so subtracting 1 makes the first
-// request to a given peer land on slot 0 and keeps connSlot 0-based in the log.
-func nextSlot(cursors *sync.Map, host string) int {
-	c, ok := cursors.Load(host)
-	if !ok {
-		// LoadOrStore rather than Store: two goroutines can reach a new peer at
-		// the same instant, and the loser must adopt the winner's cursor.
-		// Storing unconditionally would give each of them a private counter and
-		// discard whatever the other had already counted.
-		c, _ = cursors.LoadOrStore(host, new(atomic.Uint64))
-	}
-	return int((c.(*atomic.Uint64).Add(1) - 1) % connsPerPeer)
-}
+// // nextSlot returns the round-robin slot for one peer and advances that peer's
+// // own cursor. cursors is the map for the scheme in use; host is the peer's
+// // "host:port" as it appears in the request URL.
+// //
+// // Add returns the value AFTER incrementing, so subtracting 1 makes the first
+// // request to a given peer land on slot 0 and keeps connSlot 0-based in the log.
+// func nextSlot(cursors *sync.Map, host string) int {
+// 	c, ok := cursors.Load(host)
+// 	if !ok {
+// 		// LoadOrStore rather than Store: two goroutines can reach a new peer at
+// 		// the same instant, and the loser must adopt the winner's cursor.
+// 		// Storing unconditionally would give each of them a private counter and
+// 		// discard whatever the other had already counted.
+// 		c, _ = cursors.LoadOrStore(host, new(atomic.Uint64))
+// 	}
+// 	return int((c.(*atomic.Uint64).Add(1) - 1) % connsPerPeer)
+// }
 
 func newLoggingRoundTripper() *loggingRoundTripper {
 	l := &loggingRoundTripper{}
-	for i := 0; i < connsPerPeer; i++ {
+	for i := range l.clear {
 		// Each iteration builds a SEPARATE http2.Transport. Field values are
 		// identical across slots; only the instance identity differs, and that
 		// is precisely what yields one connection per slot.
@@ -214,6 +228,7 @@ func newLoggingRoundTripper() *loggingRoundTripper {
 			// back on is recovered from the client line rather than from which
 			// channel it arrived over.
 			RecvWholeResp: RecvWholeRespSink(),
+			LockCounters:  agent.LockCounters, // [AS 1216] send-lock wait per peer
 		}
 		l.clear[i] = &http2.Transport{
 			AllowHTTP: true,
@@ -224,6 +239,7 @@ func newLoggingRoundTripper() *loggingRoundTripper {
 			ReadIdleTimeout: readIdleTimeoutPeriod,
 			PingTimeout:     pingTimeoutPeriod,
 			RecvWholeResp:   RecvWholeRespSink(), // TYcustom, see l.tls above
+			LockCounters:    agent.LockCounters,  // [AS 1216]
 		}
 	}
 	return l
@@ -235,10 +251,10 @@ func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	// selected by the same test, so a request is always counted on the cursor
 	// belonging to the pool that will actually carry it.
 	pool := &l.clear
-	cursors := &l.clearNext
+	// cursors := &l.clearNext // [AS 1216]
 	if req.URL != nil && req.URL.Scheme == "https" {
 		pool = &l.tls
-		cursors = &l.tlsNext
+		// cursors = &l.tlsNext // [AS 1216]
 	}
 
 	// Round-robin over the connsPerPeer transports, per peer.
@@ -262,7 +278,7 @@ func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	if req.URL != nil {
 		host = req.URL.Host
 	}
-	connSlot := nextSlot(cursors, host)
+	connSlot := agent.PeerFor(host).NextSlot() // [AS 1216] was nextSlot(cursors, host)
 	base := pool[connSlot]
 
 	// Logging off: keep the connection layout above (connsPerPeer connections,

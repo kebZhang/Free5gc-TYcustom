@@ -21,6 +21,11 @@ require (
 
 replace golang.org/x/net => ../../xnet
 
+// [AS 1216] in-process autoscaler agent, standard library only
+require tycustom.local/autoscaler/agent v0.0.0
+
+replace tycustom.local/autoscaler/agent => ../../autoscaler/agent
+
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bytedance/sonic v1.11.6 // indirect

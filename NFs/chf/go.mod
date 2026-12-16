@@ -25,6 +25,11 @@ require (
 // it carries the HTTP_log stamps and readFrameCh capacity 0 (xnet/http2/server.go).
 replace golang.org/x/net => ../../xnet
 
+// [AS 1216] in-process autoscaler agent, standard library only
+require tycustom.local/autoscaler/agent v0.0.0
+
+replace tycustom.local/autoscaler/agent => ../../autoscaler/agent
+
 require (
 	github.com/h2non/gock v1.2.0
 	github.com/pkg/errors v0.9.1

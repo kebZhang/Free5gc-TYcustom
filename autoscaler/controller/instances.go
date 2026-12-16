@@ -1,0 +1,381 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"tycustom.local/autoscaler/policy"
+)
+
+// This file is about the number of instances: rules 6.4 and 6.5 and the
+// coordinator of section 5.3. The coordinator is small on purpose: one scale
+// operation at a time. Cross-NF coordination, anti-oscillation or an SLA-driven
+// order would go into decideInstances, between the verdict and the action.
+
+// service is what is remembered about all instances of one NF together.
+type service struct {
+	replicas     int // instances wanted
+	lastScaleOut time.Time
+	scaleIn      policy.ScaleInState
+
+	expect      int // set by this controller, not yet seen in the cluster list
+	expectUntil time.Time
+}
+
+// observe takes in the number of replicas the cluster reports. The list is up to
+// a second old, so right after a change of our own an older number is ignored.
+func (s *service) observe(n int, now time.Time) {
+	if s.expect != 0 && n != s.expect && now.Before(s.expectUntil) {
+		return
+	}
+	s.replicas, s.expect = n, 0
+}
+
+// scaleOp is one instance being added or removed.
+type scaleOp struct {
+	nf     string
+	to     int
+	victim string // the pod that has to go; empty when one is added
+	began  time.Time
+	sent   bool
+	before map[string]bool // pods there were when an instance was added
+}
+
+// of returns the instances of one NF that can be asked, oldest first.
+func (c *controller) of(nf string) []*instance {
+	var list []*instance
+	for _, in := range c.instances {
+		if in.NF == nf && in.Ready && !in.leaving {
+			list = append(list, in)
+		}
+	}
+	slices.SortFunc(list, func(a, b *instance) int {
+		if d := a.Created.Compare(b.Created); d != 0 {
+			return d
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return list
+}
+
+func (c *controller) serviceWindow(nf string) policy.ServiceWindow {
+	k := c.cfg.Instance.ScaleOut.Windows
+	s := policy.ServiceWindow{NF: nf, Replicas: c.services[nf].replicas, Complete: true}
+	for _, in := range c.of(nf) {
+		if in.seen != c.n || len(in.windows) < k {
+			s.Complete = false
+		}
+		s.SchedWait = append(s.SchedWait, in.schedWait(k))
+	}
+	return s
+}
+
+// tuned reports whether no instance has a connection or GOMAXPROCS change
+// pending. An instance that did not answer this round does not count here; its NF
+// is not scaled anyway.
+func (c *controller) tuned() bool {
+	for _, in := range c.instances {
+		if in.seen != c.n || in.leaving {
+			continue
+		}
+		if !in.proc.Settled(c.cfg.Proc) {
+			return false
+		}
+		for host, st := range in.peers {
+			if !st.Settled(in.conns[host], c.cfg.HTTP) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// lastEvents sums up the registrations finished in the last k rounds.
+func (c *controller) lastEvents(k int) policy.EventWindow {
+	t := policy.EventWindow{BaselineMs: c.cfg.Instance.BaselineMs[eventName]}
+	for _, w := range c.events[max(0, len(c.events)-k):] {
+		t.Done += w.Done
+		t.LatencyMs += w.LatencyMs
+	}
+	return t
+}
+
+func (c *controller) decideInstances(ctx context.Context) {
+	if c.op != nil && !c.opFinished() {
+		return
+	}
+	if c.n < c.judgeFrom {
+		return
+	}
+	// At most one of the two can want something: one needs a latency above
+	// baseline x 1.5, the other one below baseline x 1.2.
+	if c.decideScaleIn(ctx) {
+		return
+	}
+	c.decideScaleOut(ctx)
+}
+
+func (c *controller) decideScaleIn(ctx context.Context) bool {
+	now := c.now()
+	for _, nf := range nfNames {
+		svc, s, list := c.services[nf], c.serviceWindow(nf), c.of(nf)
+		if len(list) >= 2 && list[len(list)-1].ngap > 0 {
+			s.Complete = false // an AMF with gNBs attached must stay
+		}
+		sinceScaleOut := 24 * time.Hour
+		if !svc.lastScaleOut.IsZero() {
+			sinceScaleOut = now.Sub(svc.lastScaleOut)
+		}
+		ok, reason := policy.DecideScaleIn(&svc.scaleIn, s, c.lastEvents(len(c.events)), sinceScaleOut, now, c.cfg.Instance)
+		if ok {
+			c.startScaleIn(ctx, list[len(list)-1], reason)
+			return true
+		}
+	}
+	return false
+}
+
+func (c *controller) decideScaleOut(ctx context.Context) {
+	if len(c.cpuFree) == 0 {
+		return
+	}
+	free := 0.0
+	for _, f := range c.cpuFree {
+		free += f / float64(len(c.cpuFree))
+	}
+	var services []policy.ServiceWindow
+	for _, nf := range nfNames {
+		if len(c.of(nf)) > 0 {
+			services = append(services, c.serviceWindow(nf))
+		}
+	}
+	v := policy.DecideScaleOut(c.lastEvents(c.cfg.Instance.ScaleOut.Windows), c.tuned(), free, services, c.cfg.Instance)
+	switch v.Action {
+	case policy.Alert:
+		if c.now().Sub(c.lastAlert) >= time.Second { // not ten times a second
+			c.lastAlert = c.now()
+			c.note("alert", v.NF, "", v.Reason)
+		}
+	case policy.ScaleOut:
+		if !c.stepDown(ctx, v) {
+			c.startScaleOut(ctx, v)
+		}
+	}
+}
+
+// note logs something that needs no command.
+func (c *controller) note(kind, nf, podName, text string) {
+	c.decisions.write(decision{ID: c.nextID(), NF: nf, Pod: podName, Type: kind, Reason: text, TDecide: stamp(c.now()), Result: "ok"})
+}
+
+// stepDown lowers GOMAXPROCS of the NF that is about to get an instance, if the
+// table knows a smaller value that is better (6.4). Then no instance is added now.
+func (c *controller) stepDown(ctx context.Context, v policy.Verdict) bool {
+	did := false
+	for _, in := range c.of(v.NF) {
+		rate := in.rate(c.decideRounds())
+		target, ok, gain := policy.StepDown(in.NF, in.procs, rate, c.table, c.cfg.Proc)
+		if !ok {
+			continue
+		}
+		did = true
+		c.send(ctx, in, agentCommand{BootID: in.boot, GOMAXPROCS: &target}, []decision{{Type: "gomaxprocs", From: in.procs, To: target,
+			Reason: fmt.Sprintf("before adding an instance: req_rate=%.0f/s gain=%.2fms/UE; %s", rate, gain, v.Reason)}}, c.now())
+		in.skipHTTPWindow()
+	}
+	if did {
+		c.waitForNewWindows(1)
+	}
+	return did
+}
+
+// waitForNewWindows holds instance decisions back until scale_out.windows full
+// windows have passed, not counting the next skip ones.
+func (c *controller) waitForNewWindows(skip int64) {
+	c.judgeFrom = c.n + skip + int64(c.cfg.Instance.ScaleOut.Windows)
+}
+
+func (c *controller) startScaleOut(ctx context.Context, v policy.Verdict) {
+	from := c.services[v.NF].replicas
+	d := decision{ID: c.nextID(), NF: v.NF, Type: "scale_out", From: from, To: from + 1, Reason: v.Reason, TDecide: stamp(c.now())}
+	if c.cfg.Mode != "act" {
+		d.Result = "observe"
+		c.decisions.write(d)
+		c.waitForNewWindows(0)
+		return
+	}
+	c.op = &scaleOp{nf: v.NF, to: d.To, began: c.now(), before: map[string]bool{}}
+	for name := range c.instances {
+		c.op.before[name] = true
+	}
+	go c.execute(ctx, d, func(ctx context.Context) error { return c.cluster.scale(ctx, d.NF, d.To) })
+}
+
+func (c *controller) startScaleIn(ctx context.Context, victim *instance, reason string) {
+	from := c.services[victim.NF].replicas
+	d := decision{ID: c.nextID(), NF: victim.NF, Pod: victim.Name, Type: "scale_in", From: from, To: from - 1, Reason: reason, TDecide: stamp(c.now())}
+	if c.cfg.Mode != "act" {
+		d.Result = "observe"
+		c.decisions.write(d)
+		return
+	}
+	victim.leaving = true
+	c.op = &scaleOp{nf: victim.NF, to: d.To, victim: victim.Name, began: c.now()}
+	url, boot := c.agentURL(victim.pod), victim.boot
+	go c.execute(ctx, d, func(ctx context.Context) error { return c.removeInstance(ctx, url, boot, d.NF, d.Pod, d.To) })
+}
+
+func (c *controller) execute(ctx context.Context, d decision, do func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	d.TSend = stamp(c.now())
+	err := do(ctx)
+	d.TReply, d.Result = stamp(c.now()), result(err)
+	c.decisions.write(d)
+	c.opDone <- err
+}
+
+// removeInstance makes podName the pod that goes and lowers the replicas. The pod
+// drains itself when Kubernetes stops it (agent.Drain). Its agent is told
+// beforehand: an NRF that thinks it is being restarted drops the registrations of
+// the whole core when it stops.
+func (c *controller) removeInstance(ctx context.Context, url, boot, nf, podName string, replicas int) error {
+	yes := true
+	if _, err := c.agents.command(ctx, url, agentCommand{DecisionID: c.nextID(), BootID: boot, Retiring: &yes}); err != nil {
+		return fmt.Errorf("announcing the removal to %s: %w", podName, err)
+	}
+	if err := c.cluster.deleteFirst(ctx, podName); err != nil {
+		return err
+	}
+	return c.cluster.scale(ctx, nf, replicas)
+}
+
+// opFinished follows the running scale operation and ends it when the request
+// failed, the new pod is ready (wait_pod_ready), the removed one is gone, or the
+// timeout has passed.
+func (c *controller) opFinished() bool {
+	op, svc, cfg := c.op, c.services[c.op.nf], c.cfg.Instance.ScaleOut
+	if !op.sent {
+		select {
+		case err := <-c.opDone:
+			if err != nil {
+				if in := c.instances[op.victim]; in != nil {
+					in.leaving = false
+				}
+				return c.endOp()
+			}
+			op.sent = true
+			svc.replicas, svc.expect, svc.expectUntil = op.to, op.to, c.now().Add(5*time.Second)
+			if op.victim == "" {
+				svc.lastScaleOut = c.now()
+			}
+		default:
+			return false
+		}
+	}
+	waited := c.now().Sub(op.began)
+	late := waited > time.Duration(cfg.PodReadyTimeoutS*float64(time.Second))
+	if op.victim != "" {
+		if c.instances[op.victim] == nil || late {
+			return c.endOp()
+		}
+		return false
+	}
+	for name, in := range c.instances {
+		if in.NF == op.nf && in.Ready && !op.before[name] {
+			c.note("pod_ready", op.nf, name, fmt.Sprintf("%.1fs after the decision", waited.Seconds()))
+			return c.endOp()
+		}
+	}
+	if late {
+		c.note("alert", op.nf, "", fmt.Sprintf("the new instance is still not ready after %.0fs", waited.Seconds()))
+	}
+	if late || !cfg.WaitPodReady {
+		return c.endOp()
+	}
+	return false
+}
+
+func (c *controller) endOp() bool {
+	c.op = nil
+	c.waitForNewWindows(0)
+	return true
+}
+
+// ---- autoscaler_samples.txt --------------------------------------------------
+
+type peerLine struct {
+	Conns      int     `json:"conns"`
+	Reqs       int64   `json:"reqs"`
+	LockWaitUs float64 `json:"lock_wait_us"` // mean per request
+}
+
+// instanceLine is one window of one instance.
+type instanceLine struct {
+	T         string              `json:"t"`
+	Type      string              `json:"type"` // instance
+	NF        string              `json:"nf"`
+	Pod       string              `json:"pod"`
+	DtMs      float64             `json:"dt_ms"`
+	Procs     int                 `json:"gomaxprocs"`
+	ReqRate   float64             `json:"req_rate"`
+	SchedWait float64             `json:"sched_wait"`
+	CPUCores  float64             `json:"cpu_cores"` // cores this pod used
+	CPUUtil   float64             `json:"cpu_util"`  // cpu_cores / gomaxprocs
+	GC        int64               `json:"gc"`
+	HTTP      map[string]peerLine `json:"http"`
+	Started   int64               `json:"reg_started,omitempty"` // AMF only, like the rest
+	Done      int64               `json:"reg_done,omitempty"`
+	MeanMs    float64             `json:"reg_mean_ms,omitempty"`
+	Buckets   []int64             `json:"reg_buckets,omitempty"` // bounds: bucketsMs in autoscaler/agent/event.go
+}
+
+// roundLine is what the instance rules saw in one round.
+type roundLine struct {
+	T        string         `json:"t"`
+	Type     string         `json:"type"` // round
+	CPUFree  float64        `json:"cpu_free"`
+	Done     int64          `json:"reg_done"`    // last scale_out.windows windows
+	MeanMs   float64        `json:"reg_mean_ms"` // last scale_out.windows windows
+	Tuned    bool           `json:"tuned"`
+	Replicas map[string]int `json:"replicas"`
+}
+
+func (c *controller) logInstance(in *instance, m, prev *agentMetrics, w window, peers map[string]peerLine) {
+	sec := w.dt.Seconds()
+	l := instanceLine{
+		T: stamp(c.now()), Type: "instance", NF: in.NF, Pod: in.Name, DtMs: round2(sec * 1e3), Procs: m.GOMAXPROCS,
+		ReqRate: round2(float64(w.reqs) / sec), SchedWait: round2(w.schedSec / sec), CPUCores: round2(in.cpuCores(1)), CPUUtil: math.Round(in.cpuUtil(1)*1e4) / 1e4,
+		GC: m.GCCycles - prev.GCCycles, HTTP: peers,
+	}
+	e, pe := m.Event[eventName], prev.Event[eventName]
+	l.Started, l.Done = e.Started-pe.Started, e.Done-pe.Done
+	if l.Done > 0 {
+		l.MeanMs = round2(float64(e.LatencyNs-pe.LatencyNs) / 1e6 / float64(l.Done))
+		for i, n := range e.Buckets {
+			if i < len(pe.Buckets) {
+				n -= pe.Buckets[i]
+			}
+			l.Buckets = append(l.Buckets, n)
+		}
+	}
+	c.samples.write(l)
+}
+
+func (c *controller) logRound() {
+	e := c.lastEvents(c.cfg.Instance.ScaleOut.Windows)
+	l := roundLine{T: stamp(c.now()), Type: "round", Done: e.Done, MeanMs: round2(e.MeanMs()), Tuned: c.tuned(), Replicas: map[string]int{}}
+	if n := len(c.cpuFree); n > 0 {
+		l.CPUFree = round2(c.cpuFree[n-1])
+	}
+	for nf, s := range c.services {
+		if s.replicas > 0 {
+			l.Replicas[nf] = s.replicas
+		}
+	}
+	c.samples.write(l)
+}

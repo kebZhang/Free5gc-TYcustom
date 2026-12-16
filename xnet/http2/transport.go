@@ -192,6 +192,12 @@ type Transport struct {
 	// is never looked up (see requestTrace) and no connection identity is kept.
 	RecvWholeResp chan<- RecvWholeRespEvent
 
+	// [AS 1216] LockCounters, if non-nil, is called once for every connection
+	// dialled, with the "host:port" it was dialled for. Each request sent on that
+	// connection then adds its wait for the connection's reqHeaderMu (ns) to the
+	// first counter and 1 to the second. Independent of RecvWholeResp.
+	LockCounters func(addr string) (waitNs, reqs *atomic.Int64)
+
 	// t1, if non-nil, is the standard library Transport using
 	// this transport. Its settings are used (but not its
 	// RoundTrip method, etc).
@@ -333,6 +339,9 @@ type ClientConn struct {
 	atomicReused  uint32               // whether conn is being reused; atomic
 	singleUse     bool                 // whether being used for a single http.Request
 	getConnCalled bool                 // used by clientConnPool
+
+	// [AS 1216] see Transport.LockCounters; both nil when it is not set.
+	lockWaitNs, lockReqs *atomic.Int64
 
 	// readLoop goroutine fields:
 	readerDone chan struct{} // closed on error
@@ -744,7 +753,14 @@ func (t *Transport) dialClientConn(ctx context.Context, addr string, singleUse b
 	if err != nil {
 		return nil, err
 	}
-	return t.newClientConn(tconn, singleUse)
+	// [AS 1216] was: return t.newClientConn(tconn, singleUse)
+	// Nobody else knows cc yet except its read loop, which never looks at these
+	// two fields, so plain assignments are enough.
+	cc, err := t.newClientConn(tconn, singleUse)
+	if err == nil && t.LockCounters != nil {
+		cc.lockWaitNs, cc.lockReqs = t.LockCounters(addr)
+	}
+	return cc, err
 }
 
 func (t *Transport) newTLSConfig(host string) *tls.Config {
@@ -1463,6 +1479,15 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 	if cs.instr != nil {
 		cs.instr.mUnixNano.Store(time.Now().UnixNano())
 	}
+	// [AS 1216] The wait for reqHeaderMu, for Transport.LockCounters. When the lock
+	// is free the wait is zero and the clock is not read. A request that has to
+	// queue reads it here and once more when it gets the lock; the sum is updated
+	// after the release, below.
+	var lockWaitStart time.Time
+	var lockWait time.Duration
+	if cc.lockReqs != nil && len(cc.reqHeaderMu) != 0 {
+		lockWaitStart = time.Now()
+	}
 	select {
 	case cc.reqHeaderMu <- struct{}{}:
 		// TYcustom M2 (req_header_mu_acq_time): the lock is now held.
@@ -1480,6 +1505,11 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 		// read to this branch.
 		if cs.instr != nil {
 			cs.instr.mAcqUnixNano.Store(time.Now().UnixNano())
+		}
+		// [AS 1216] the one exception to the rule above, and only for a request
+		// that had to queue.
+		if !lockWaitStart.IsZero() {
+			lockWait = time.Since(lockWaitStart)
 		}
 	case <-cs.reqCancel:
 		return errRequestCanceled
@@ -1562,6 +1592,12 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 	// which is precisely the boundary wrote_time alone could not show.
 	if cs.instr != nil {
 		cs.instr.mRelUnixNano.Store(time.Now().UnixNano())
+	}
+	// [AS 1216] Not on the error path above: that request is retried on another
+	// connection and would be counted twice.
+	if cc.lockReqs != nil {
+		cc.lockWaitNs.Add(int64(lockWait))
+		cc.lockReqs.Add(1)
 	}
 	if err != nil {
 		return err

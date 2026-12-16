@@ -198,7 +198,8 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 		failEapAkaNoti := ConstructFailEapAkaNotification(eapContent.Id)
 		eapSession.EapPayload = failEapAkaNoti
 		self := ausf_context.GetSelf()
-		linkUrl := self.Url + factory.AusfAuthResUriPrefix + "/ue-authentications/" + eapSessionID + "/eap-session"
+		// [AS 1216] PodUrl was Url, see ausf_context_init.go
+		linkUrl := self.PodUrl + factory.AusfAuthResUriPrefix + "/ue-authentications/" + eapSessionID + "/eap-session"
 		linksValue := models.Link{Href: linkUrl}
 		eapSession.Links = make(map[string][]models.Link)
 		eapSession.Links["eap-session"] = []models.Link{linksValue}
@@ -307,7 +308,8 @@ func (p *Processor) UeAuthPostRequestProcedure(c *gin.Context, updateAuthenticat
 	logger.UeAuthLog.Infof("Add SuciSupiPair (%s, %s) to map.\n", supiOrSuci, ueid)
 	ausf_context.AddSuciSupiPairToMap(supiOrSuci, ueid)
 
-	locationURI := self.Url + factory.AusfAuthResUriPrefix + "/ue-authentications/" + supiOrSuci
+	// [AS 1216] PodUrl was Url, see ausf_context_init.go
+	locationURI := self.PodUrl + factory.AusfAuthResUriPrefix + "/ue-authentications/" + supiOrSuci
 	putLink := locationURI
 	switch authInfoResult.AuthType {
 	case models.UdmUeauAuthType__5_G_AKA:

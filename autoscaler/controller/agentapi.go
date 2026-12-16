@@ -1,0 +1,114 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// The two calls the agent answers; see autoscaler/agent/agent.go.
+
+type agentMetrics struct {
+	NF           string `json:"nf"`
+	BootID       string `json:"boot_id"`
+	UptimeNs     int64  `json:"uptime_ns"`
+	LastDecision struct {
+		ID   int64  `json:"id"`
+		Recv string `json:"recv"`
+		Done string `json:"done"`
+	} `json:"last_decision"`
+	GOMAXPROCS    int                  `json:"gomaxprocs"`
+	ReqCount      int64                `json:"req_count"`
+	HTTP          map[string]agentPeer `json:"http"`
+	SchedTotalSec float64              `json:"sched_total_sec"`
+	CPUSec        float64              `json:"cpu_sec"`
+	GCCycles      int64                `json:"gc_cycles"`
+	NGAPConns     int                  `json:"ngap_conns"`
+	Event         map[string]struct {
+		Started   int64   `json:"started"`
+		Done      int64   `json:"done"`
+		LatencyNs int64   `json:"latency_ns"`
+		Buckets   []int64 `json:"buckets"`
+	} `json:"event"`
+}
+
+type agentPeer struct {
+	Conns      int   `json:"conns"`
+	ReqCount   int64 `json:"req_count"`
+	WaitlockNs int64 `json:"waitlock_ns"`
+}
+
+type agentCommand struct {
+	DecisionID       int64          `json:"decision_id"`
+	BootID           string         `json:"boot_id"`
+	GOMAXPROCS       *int           `json:"gomaxprocs,omitempty"`
+	HTTPConns        map[string]int `json:"http_conns,omitempty"`
+	HTTPConnsDefault *int           `json:"http_conns_default,omitempty"`
+	Retiring         *bool          `json:"retiring,omitempty"`
+}
+
+type agentReply struct {
+	Recv string `json:"recv"`
+	Done string `json:"done"`
+}
+
+// refused is an answer other than 200: trying again would not help.
+type refused struct{ text string }
+
+func (e refused) Error() string { return e.text }
+
+type agentClient struct{ http *http.Client }
+
+func newAgentClient() *agentClient {
+	return &agentClient{&http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 4, IdleConnTimeout: time.Minute}}}
+}
+
+func (a *agentClient) metrics(ctx context.Context, base string) (*agentMetrics, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/agent/v1/metrics", nil)
+	if err != nil {
+		return nil, err
+	}
+	m := &agentMetrics{}
+	return m, a.do(req, m)
+}
+
+// command sends c, once more if the first try got no answer. Sending the same
+// end state twice does no harm.
+func (a *agentClient) command(ctx context.Context, base string, c agentCommand) (agentReply, error) {
+	body, err := json.Marshal(c)
+	if err != nil {
+		return agentReply{}, err
+	}
+	var r agentReply
+	for try := 0; ; try++ {
+		tctx, cancel := context.WithTimeout(ctx, time.Second)
+		req, err := http.NewRequestWithContext(tctx, http.MethodPost, base+"/agent/v1/config", bytes.NewReader(body))
+		if err == nil {
+			err = a.do(req, &r)
+		}
+		cancel()
+		if _, no := err.(refused); err == nil || no || try == 1 {
+			return r, err
+		}
+	}
+}
+
+func (a *agentClient) do(req *http.Request, out any) error {
+	res, err := a.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
+		return err
+	}
+	if res.StatusCode != http.StatusOK {
+		return refused{fmt.Sprintf("%d %s", res.StatusCode, bytes.TrimSpace(raw))}
+	}
+	return json.Unmarshal(raw, out)
+}

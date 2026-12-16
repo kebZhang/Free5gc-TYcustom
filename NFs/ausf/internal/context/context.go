@@ -19,6 +19,7 @@ type AUSFContext struct {
 	RegisterIPv4         string
 	BindingIPv4          string
 	Url                  string
+	PodUrl               string // [AS 1216] like Url, with this pod's IP instead of the Service name
 	UriScheme            models.UriScheme
 	NrfUri               string
 	NrfCertPem           string

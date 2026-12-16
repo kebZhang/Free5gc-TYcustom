@@ -1,0 +1,237 @@
+// Package agent is the part of the autoscaler that runs inside every NF process
+// (modify_plan/Autoscaler_3cfg_1216.md, sections 3.1 and 4).
+//
+// It counts, answers and executes; it decides nothing:
+//   - on the request path it only adds to a few atomic counters;
+//   - GET  :7070/agent/v1/metrics returns those counters;
+//   - POST :7070/agent/v1/config changes GOMAXPROCS or the number of HTTP/2
+//     connections towards one target NF.
+//
+// Every value returned is counted since the process started and never reset. The
+// controller subtracts two readings, so a lost or late reading loses nothing.
+//
+// There is no background work: nobody asks, nothing runs. The port is separate
+// from :6060 (pprof, trace, forced GC, schedstat) on purpose.
+package agent
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Enabled is the compile-time switch of the agent, independent of
+// accesslog.Enabled. false: nothing listens on :7070, AMF takes no registration
+// timestamps, and every target NF keeps one connection.
+const Enabled = true
+
+// listenAddr must match sampling.agent_port in autoscaler/config/autoscaler.yaml.
+const listenAddr = "0.0.0.0:7070"
+
+// Options connects the agent to the process it lives in. The functions come from
+// the local xnet fork (golang.org/x/net/http2); they are passed in so that this
+// module depends on nothing but the standard library.
+type Options struct {
+	NF              string        // "UDR"
+	InboundRequests func() uint64 // HTTP/2 requests received since start
+	InboundActive   func() int64  // HTTP/2 requests being handled now
+	GoAway          func()        // asks every peer to leave its connection to this process
+}
+
+var (
+	opts      Options
+	startTime = time.Now()
+	bootID    = newBootID()
+
+	// configMu serialises config commands and guards last.
+	configMu sync.Mutex
+	last     lastDecision
+
+	retiring atomic.Bool
+)
+
+type lastDecision struct {
+	ID   int64  `json:"id"` // 0: no command executed since the process started
+	Recv string `json:"recv,omitempty"`
+	Done string `json:"done,omitempty"`
+}
+
+func newBootID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%016x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+// Start opens :7070. Call it once, at the start of main().
+func Start(o Options) {
+	opts = o
+	if !Enabled {
+		return
+	}
+	go func() {
+		if err := http.ListenAndServe(listenAddr, handler()); err != nil {
+			fmt.Fprintf(os.Stderr, "autoscaler agent on %s exited: %v\n", listenAddr, err)
+		}
+	}()
+}
+
+// Retiring reports whether the controller announced that this pod is about to be
+// removed by a scale-in, as opposed to a restart of the NF.
+func Retiring() bool { return retiring.Load() }
+
+func handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agent/v1/metrics", handleMetrics)
+	mux.HandleFunc("POST /agent/v1/config", handleConfig)
+	return mux
+}
+
+type metricsReply struct {
+	NF            string                 `json:"nf"`
+	BootID        string                 `json:"boot_id"`
+	UptimeNs      int64                  `json:"uptime_ns"`
+	LastDecision  lastDecision           `json:"last_decision"`
+	GOMAXPROCS    int                    `json:"gomaxprocs"`
+	ReqCount      uint64                 `json:"req_count"`
+	HTTP          map[string]peerMetrics `json:"http"`
+	SchedTotalSec float64                `json:"sched_total_sec"`
+	CPUSec        float64                `json:"cpu_sec"`
+	GCCycles      uint64                 `json:"gc_cycles"`
+	NGAPConns     *int32                 `json:"ngap_conns,omitempty"` // AMF only
+	Event         map[string]eventTotals `json:"event"`
+	// Series is reserved for metrics the agent would have to sample faster than
+	// the controller asks. None needs that today: totals are enough.
+	Series map[string][]float64 `json:"series"`
+}
+
+func handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	m := metricsReply{
+		NF:     opts.NF,
+		BootID: bootID,
+		HTTP:   peerSnapshot(),
+		Event:  eventSnapshot(),
+		Series: map[string][]float64{},
+	}
+	m.SchedTotalSec, m.GCCycles = readRuntime()
+	m.CPUSec = cpuSeconds()
+	m.GOMAXPROCS = runtime.GOMAXPROCS(0)
+	if opts.InboundRequests != nil {
+		m.ReqCount = opts.InboundRequests()
+	}
+	if read := ngapConns.Load(); read != nil {
+		n := (*read)()
+		m.NGAPConns = &n
+	}
+	configMu.Lock()
+	m.LastDecision = last
+	configMu.Unlock()
+	m.UptimeNs = int64(time.Since(startTime)) // monotonic, taken next to the counters
+	writeJSON(w, http.StatusOK, m)
+}
+
+type configRequest struct {
+	DecisionID       int64          `json:"decision_id"`
+	BootID           string         `json:"boot_id"`
+	GOMAXPROCS       *int           `json:"gomaxprocs"`
+	HTTPConns        map[string]int `json:"http_conns"`
+	HTTPConnsDefault *int           `json:"http_conns_default"`
+	Retiring         *bool          `json:"retiring"`
+}
+
+type configReply struct {
+	DecisionID int64          `json:"decision_id"`
+	GOMAXPROCS int            `json:"gomaxprocs"`
+	HTTPConns  map[string]int `json:"http_conns"`
+	Recv       string         `json:"recv"`
+	Done       string         `json:"done"`
+}
+
+// handleConfig executes one command. Every value is the wanted end state, never
+// "one more", so a command sent twice does no harm. Nothing is changed unless
+// the whole command is valid.
+func handleConfig(w http.ResponseWriter, r *http.Request) {
+	recv := time.Now()
+	var c configRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		writeError(w, http.StatusBadRequest, "bad command: %v", err)
+		return
+	}
+
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	if c.BootID != bootID {
+		writeError(w, http.StatusConflict, "boot_id is %s: the process restarted", bootID)
+		return
+	}
+	if c.DecisionID <= 0 || c.DecisionID < last.ID {
+		writeError(w, http.StatusConflict, "decision %d is older than %d", c.DecisionID, last.ID)
+		return
+	}
+	if c.GOMAXPROCS != nil && (*c.GOMAXPROCS < 1 || *c.GOMAXPROCS > runtime.NumCPU()) {
+		writeError(w, http.StatusBadRequest, "gomaxprocs %d is outside 1..%d", *c.GOMAXPROCS, runtime.NumCPU())
+		return
+	}
+	if c.HTTPConnsDefault != nil && !validConns(*c.HTTPConnsDefault) {
+		writeError(w, http.StatusBadRequest, "http_conns_default %d is outside 1..%d", *c.HTTPConnsDefault, MaxConns)
+		return
+	}
+	targets := make(map[string]*Peer, len(c.HTTPConns))
+	for host, n := range c.HTTPConns {
+		if !validConns(n) {
+			writeError(w, http.StatusBadRequest, "http_conns %s=%d is outside 1..%d", host, n, MaxConns)
+			return
+		}
+		p, ok := peers.Load(host)
+		if !ok {
+			writeError(w, http.StatusNotFound, "no request was ever sent to %s", host)
+			return
+		}
+		targets[host] = p.(*Peer)
+	}
+
+	reply := configReply{DecisionID: c.DecisionID, HTTPConns: map[string]int{}}
+	if c.HTTPConnsDefault != nil {
+		defaultConns.Store(int32(*c.HTTPConnsDefault))
+	}
+	for host, p := range targets {
+		p.active.Store(int32(c.HTTPConns[host]))
+		reply.HTTPConns[host] = c.HTTPConns[host]
+	}
+	// Only when it differs: every call stops the world, even one that changes nothing.
+	if c.GOMAXPROCS != nil && *c.GOMAXPROCS != runtime.GOMAXPROCS(0) {
+		runtime.GOMAXPROCS(*c.GOMAXPROCS)
+	}
+	if c.Retiring != nil {
+		retiring.Store(*c.Retiring)
+	}
+	reply.GOMAXPROCS = runtime.GOMAXPROCS(0)
+	reply.Recv, reply.Done = stamp(recv), stamp(time.Now())
+	last = lastDecision{ID: c.DecisionID, Recv: reply.Recv, Done: reply.Done}
+	writeJSON(w, http.StatusOK, reply)
+}
+
+func validConns(n int) bool { return n >= 1 && n <= MaxConns }
+
+func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, format string, args ...any) {
+	writeJSON(w, code, map[string]string{"error": fmt.Sprintf(format, args...)})
+}

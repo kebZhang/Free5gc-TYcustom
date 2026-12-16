@@ -1,0 +1,75 @@
+# Autoscaler controller. apply_config.sh fills in __NAMESPACE__, __IMAGE__ and
+# __LOG_DIR__ (log.dir of autoscaler.yaml); do not kubectl apply this file directly.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: autoscaler
+  namespace: __NAMESPACE__
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: autoscaler
+  namespace: __NAMESPACE__
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    resourceNames: [free5gc-amf, free5gc-ausf, free5gc-udm, free5gc-udr, free5gc-pcf, free5gc-nrf, free5gc-nssf, free5gc-smf, free5gc-chf]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "patch"]   # patch: the pod-deletion-cost annotation, says which pod goes first
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: autoscaler
+  namespace: __NAMESPACE__
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: autoscaler
+subjects:
+  - kind: ServiceAccount
+    name: autoscaler
+    namespace: __NAMESPACE__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autoscaler
+  namespace: __NAMESPACE__
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # never two controllers at once
+  selector:
+    matchLabels:
+      app: autoscaler
+  template:
+    metadata:
+      labels:
+        app: autoscaler
+    spec:
+      serviceAccountName: autoscaler
+      containers:
+        - name: autoscaler
+          image: __IMAGE__
+          imagePullPolicy: Never
+          args: ["-namespace", "__NAMESPACE__"]
+          resources:
+            requests: {cpu: "1", memory: 128Mi}   # its share when the NFs fill the machine
+          volumeMounts:
+            - {name: config, mountPath: /etc/autoscaler}
+            - {name: log, mountPath: __LOG_DIR__}
+      volumes:
+        - name: config
+          configMap:
+            name: autoscaler-config
+        - name: log
+          hostPath:
+            path: __LOG_DIR__
+            type: DirectoryOrCreate

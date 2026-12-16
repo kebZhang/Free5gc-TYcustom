@@ -76,6 +76,13 @@ RUN set -eux; \
       test "$resolved" = "/src/xnet"; \
     done
 
+# [AS 1216] 九个 NF 的 autoscaler agent 也必须解析到本地副本 (/src/autoscaler/agent)
+RUN set -eux; \
+    for nf in amf ausf nrf nssf pcf smf udm udr chf; do \
+      cd "/src/NFs/$nf"; \
+      test "$(go list -m -f '{{with .Replace}}{{.Dir}}{{end}}' tycustom.local/autoscaler/agent)" = "/src/autoscaler/agent"; \
+    done
+
 # [PFCPlog 1122] smf 还要解析到本地 pfcp 库副本 (/src/pfcp)，PFCP_log 的打点在里面
 RUN set -eux; \
     cd /src/NFs/smf; \
@@ -217,6 +224,10 @@ COPY --from=builder /out/ /free5gc/
 # 调试工具，upf 本身不调用。config/、log/ 与官方镜像的目录布局保持一致。
 COPY --from=upf-builder /out/upf /free5gc/upf
 RUN mkdir -p /free5gc/config /free5gc/log
+
+# [AS 1216] 复位脚本随 NF 镜像走：deploy_newtar.sh 和 Update_*.sh 在节点上从
+# 运行中的 pod 里把它取到 ~/reset_autoscaler.sh
+COPY autoscaler/deploy/reset_autoscaler.sh /free5gc/tools/reset_autoscaler.sh
 
 # deploy.sh 读这个 label 判断镜像里有没有 upf（没有就让 UPF 用官方镜像）
 LABEL tycustom.nfs="amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf upf"

@@ -25,6 +25,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 type AmfAppInterface interface {
@@ -298,16 +299,21 @@ func (a *AmfApp) WaitRoutineStopped() {
 
 func (a *AmfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating AMF...")
-	a.CallServerStop()
+	// a.CallServerStop() // [AS 1216] moved below
 	// deregister with NRF
-	problemDetails, err_deg := a.Consumer().SendDeregisterNFInstance()
-	if problemDetails != nil {
-		logger.MainLog.Errorf("Deregister NF instance Failed Problem[%+v]", problemDetails)
-	} else if err_deg != nil {
-		logger.MainLog.Errorf("Deregister NF instance Error[%+v]", err_deg)
-	} else {
-		logger.MainLog.Infof("[AMF] Deregister from NRF successfully")
-	}
+	// [AS 1216] Deregister first, then let the running requests finish, then close
+	// the server. Before, the server was closed first and cut them off.
+	agent.Drain(func() {
+		problemDetails, err_deg := a.Consumer().SendDeregisterNFInstance()
+		if problemDetails != nil {
+			logger.MainLog.Errorf("Deregister NF instance Failed Problem[%+v]", problemDetails)
+		} else if err_deg != nil {
+			logger.MainLog.Errorf("Deregister NF instance Error[%+v]", err_deg)
+		} else {
+			logger.MainLog.Infof("[AMF] Deregister from NRF successfully")
+		}
+	})
+	a.CallServerStop()
 
 	// TODO: forward registered UE contexts to target AMF in the same AMF set if there is one
 

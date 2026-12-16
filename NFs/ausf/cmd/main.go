@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/urfave/cli/v2"
+	"golang.org/x/net/http2" // [AS 1216] the local fork, see agent.Start in main()
 
 	"github.com/free5gc/ausf/internal/accesslog" // [profON 1122] for RegisterSchedStat, see main()
 	"github.com/free5gc/ausf/internal/logger"
@@ -27,6 +28,7 @@ import (
 	"github.com/free5gc/ausf/pkg/service"
 	logger_util "github.com/free5gc/util/logger"
 	"github.com/free5gc/util/version"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 var AUSF *service.AusfApp
@@ -84,6 +86,15 @@ func main() {
 			logger.MainLog.Warnf("pprof server on :6060 exited: %v", err)
 		}
 	}()
+
+	// [AS 1216] Autoscaler agent: counters and commands on :7070, kept apart from
+	// the :6060 above. Off switch: agent.Enabled in autoscaler/agent/agent.go.
+	agent.Start(agent.Options{
+		NF:              "AUSF",
+		InboundRequests: http2.InboundRequests,
+		InboundActive:   http2.InboundActive,
+		GoAway:          http2.GoAway,
+	})
 
 	app := cli.NewApp()
 	app.Name = "ausf"

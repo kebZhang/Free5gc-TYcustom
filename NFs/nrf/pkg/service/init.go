@@ -21,6 +21,7 @@ import (
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
 	"github.com/free5gc/util/mongoapi"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 var NRF *NrfApp
@@ -210,14 +211,20 @@ func (a *NrfApp) Terminate() {
 func (a *NrfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating NRF...")
 
-	waitTime := 5
-	logger.MainLog.Infof("Waiting for %vs for other NFs to deregister", waitTime)
-	a.waitNfDeregister(waitTime)
+	// [AS 1216] Scale-in: the other NRF instance stays and keeps its profiles in
+	// the same collection. Dropping it would deregister every NF of the core.
+	if agent.Retiring() {
+		agent.Drain(nil)
+	} else {
+		waitTime := 5
+		logger.MainLog.Infof("Waiting for %vs for other NFs to deregister", waitTime)
+		a.waitNfDeregister(waitTime)
 
-	logger.MainLog.Infof("Remove NF Profile...")
-	err := mongoapi.Drop(nrf_context.NfProfileCollName)
-	if err != nil {
-		logger.MainLog.Errorf("Drop NfProfile collection failed: %+v", err)
+		logger.MainLog.Infof("Remove NF Profile...")
+		err := mongoapi.Drop(nrf_context.NfProfileCollName)
+		if err != nil {
+			logger.MainLog.Errorf("Drop NfProfile collection failed: %+v", err)
+		}
 	}
 
 	a.sbiServer.Stop()

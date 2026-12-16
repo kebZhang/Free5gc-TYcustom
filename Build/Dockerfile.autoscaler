@@ -1,0 +1,14 @@
+# Controller of the autoscaler (autoscaler/controller). Kept apart from
+# Dockerfile.custom: changing a rule only needs this small image, no NF is
+# rebuilt or restarted. Built by build_autoscaler.sh.
+FROM golang:1.25-bookworm AS builder
+WORKDIR /src/autoscaler
+COPY autoscaler/ ./
+RUN cd controller && CGO_ENABLED=0 go build -trimpath -o /out/autoscaler .
+
+FROM alpine:3.19
+COPY --from=builder /out/autoscaler /autoscaler
+# The default config has to be valid; the real one is mounted over it.
+COPY autoscaler/config/ /etc/autoscaler/
+RUN /autoscaler -check
+ENTRYPOINT ["/autoscaler"]

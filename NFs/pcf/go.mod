@@ -23,6 +23,11 @@ require (
 
 replace golang.org/x/net => ../../xnet
 
+// [AS 1216] in-process autoscaler agent, standard library only
+require tycustom.local/autoscaler/agent v0.0.0
+
+replace tycustom.local/autoscaler/agent => ../../autoscaler/agent
+
 require (
 	github.com/free5gc/aper v1.1.0 // indirect
 	github.com/free5gc/nas v1.2.2 // indirect

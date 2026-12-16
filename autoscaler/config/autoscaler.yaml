@@ -1,0 +1,61 @@
+# Autoscaler settings. Everything that can be tuned is here, nothing is hard-coded.
+#
+# To apply a change:
+#   edit this file on the node (~/autoscaler/autoscaler.yaml), then run ~/autoscaler/apply_config.sh
+# Only the controller restarts. No NF restarts, and connections / GOMAXPROCS that
+# were already tuned stay as they are (use ~/reset_autoscaler.sh to go back to "initial").
+#
+# A misspelled name or a value out of range makes the controller exit with an
+# error instead of silently using a default.
+# NF names: AMF AUSF UDM UDR PCF NRF NSSF SMF CHF. "default" = every NF not listed.
+
+mode: observe                  # observe = only decide and log; act = carry the decisions out
+
+sampling:
+  interval_ms: 100             # read every instance this often; this is the length of one "window"
+  timeout_ms: 80               # give up on an instance's answer after this; must be below interval_ms
+  agent_port: 7070             # port of the agent inside the NFs; to change it, change autoscaler/agent/agent.go too
+
+http_conn:                     # plan section 6.1
+  enabled: true                # false = keep "initial" forever
+  initial: 1                   # connections per NF pair at start
+  max: 8                       # upper limit per NF pair (16 at most)
+  lockwait_threshold_us: 10    # mean send-lock wait per request above this = over the limit
+  windows_over: 2              # add 1 connection after this many windows in a row over the limit
+  skip_windows_after_add: 1    # then ignore this many windows
+  min_requests_per_window: 10  # a window with fewer requests counts as not over
+
+gomaxprocs:                    # plan section 6.3
+  enabled: true                # false = keep "initial" forever
+  initial: {AMF: 128, UDR: 128, default: 32}
+  table_file: gomaxprocs_table.json   # offline table; an NF that is not in it is never changed
+  decide_interval_ms: 500      # look the table up this often; must be a multiple of interval_ms
+  min_gain_ms_per_ue: {default: 1}    # change only if one UE gains at least this much; per NF e.g. {default: 1, UDR: 0.5}
+  confirm_rounds: 2            # the same value must win this many times in a row
+  min_gain_before_scale_out_ms_per_ue: 0.1   # before adding an instance, go DOWN to a better value that gains more than this (6.4)
+
+instance:                      # plan sections 6.4 and 6.5
+  enabled: true
+  max: 2                       # instances per NF
+  allow:                       # false = this NF is never scaled, only reported
+    {AMF: true, AUSF: true, UDM: true, UDR: true, PCF: true,
+     NRF: true, NSSF: true, SMF: true, CHF: true}
+  sched_wait_threshold: {default: 6}  # goroutines waiting for a P, mean; per NF e.g. {default: 6, UDM: 5.5}
+  cpu_headroom_min: 0.20       # add nothing when less than this share of the machine is idle
+  baseline_ms: {registration: 29.5}   # AMF-side latency at RQ200. Measured WITHOUT the MongoDB ueId index: measure again
+  scale_out:
+    e2e_factor: 1.5            # slow = mean latency above baseline x this
+    windows: 3                 # ... over the last this many windows
+    min_events: 100            # ... with at least this many registrations finished in them
+    imbalance_factor: 0.8      # one instance over the limit but the mean below limit x this = uneven load, add nothing
+    wait_pod_ready: true       # wait for the new pod before another instance may be added
+    pod_ready_timeout_s: 60    # ... at most this long; the pod is kept either way
+  scale_in:
+    e2e_factor: 1.2            # fast enough = mean latency below baseline x this
+    sched_wait_factor: 0.6     # (sum over the instances) / (N-1) must be below limit x this
+    hold_s: 5                  # all conditions must hold this long
+    min_events: 100            # fewer registrations than this in hold_s = no load, counts as fast enough
+    cooldown_s: 30             # and the last added instance must be older than this
+
+log:
+  dir: /local/autoscaler_log   # on the node; autoscaler_decisions.txt and autoscaler_samples.txt

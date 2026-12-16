@@ -21,6 +21,7 @@ import (
 	"github.com/free5gc/udm/pkg/factory"
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 var _ app.App = &UdmApp{}
@@ -188,26 +189,31 @@ func (a *UdmApp) Terminate() {
 
 func (a *UdmApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating UDM...")
-	a.CallServerStop()
+	// a.CallServerStop() // [AS 1216] moved below
 
 	// deregister with NRF
-	err := a.Consumer().SendDeregisterNFInstance()
-	if err != nil {
-		switch apiErr := err.(type) {
-		case openapi.GenericOpenAPIError:
-			switch errModel := apiErr.Model().(type) {
-			case NFManagement.DeregisterNFInstanceError:
-				pd := &errModel.ProblemDetails
-				logger.InitLog.Errorf("Deregister NF instance Failed Problem[%+v]", pd)
+	// [AS 1216] Deregister first, then let the running requests finish, then close
+	// the server. Before, the server was closed first and cut them off.
+	agent.Drain(func() {
+		err := a.Consumer().SendDeregisterNFInstance()
+		if err != nil {
+			switch apiErr := err.(type) {
+			case openapi.GenericOpenAPIError:
+				switch errModel := apiErr.Model().(type) {
+				case NFManagement.DeregisterNFInstanceError:
+					pd := &errModel.ProblemDetails
+					logger.InitLog.Errorf("Deregister NF instance Failed Problem[%+v]", pd)
+				case error:
+					logger.InitLog.Errorf("Deregister NF instance Error[%+v]", err)
+				}
 			case error:
 				logger.InitLog.Errorf("Deregister NF instance Error[%+v]", err)
 			}
-		case error:
-			logger.InitLog.Errorf("Deregister NF instance Error[%+v]", err)
+		} else {
+			logger.InitLog.Infof("Deregister from NRF successfully")
 		}
-	} else {
-		logger.InitLog.Infof("Deregister from NRF successfully")
-	}
+	})
+	a.CallServerStop()
 
 	logger.MainLog.Infof("UDM SBI Server terminated")
 }

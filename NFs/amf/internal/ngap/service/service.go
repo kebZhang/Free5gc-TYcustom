@@ -16,6 +16,7 @@ import (
 	"github.com/free5gc/amf/pkg/factory"
 	"github.com/free5gc/ngap"
 	"github.com/free5gc/sctp"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 type NGAPHandler struct {
@@ -56,6 +57,8 @@ func NewSctpConfig(cfg *factory.Sctp) *sctp.SocketConfig {
 }
 
 func Run(addresses []string, port int, handler NGAPHandler, sctpConfig *sctp.SocketConfig) {
+	agent.SetNGAPConns(func() int32 { return atomic.LoadInt32(&activeConns) }) // [AS 1216]
+
 	ips := []net.IPAddr{}
 
 	for _, addr := range addresses {
@@ -225,8 +228,9 @@ func handleConnection(conn *sctp.SCTPConn, bufsize uint32, handler NGAPHandler) 
 		// carried with the message and only written to AMF_log later, once the
 		// NAS layer has confirmed the message type. Never falls on the I/O path.
 		// AMF_log is its only consumer, so with logging off it stays zero.
+		// [AS 1216] The autoscaler agent is a second one (registration latency).
 		var recvTime time.Time
-		if accesslog.Enabled {
+		if accesslog.Enabled || agent.Enabled {
 			recvTime = time.Now()
 		}
 		if err != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
 	"github.com/free5gc/util/mongoapi"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 type UdrApp struct {
@@ -238,8 +239,12 @@ func (a *UdrApp) Terminate() {
 
 func (a *UdrApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating UDR...")
+	// [AS 1216] Deregister first, then let the running requests finish, then close
+	// the server. Before, the server was closed first and cut them off.
+	// a.CallServerStop()
+	// a.deregisterFromNrf()
+	agent.Drain(a.deregisterFromNrf)
 	a.CallServerStop()
-	a.deregisterFromNrf()
 }
 
 func (a *UdrApp) CallServerStop() {

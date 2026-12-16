@@ -2,6 +2,7 @@ package message
 
 import (
 	"fmt"
+	"time" // [AS 1216]
 
 	"github.com/free5gc/amf/internal/accesslog"
 	"github.com/free5gc/amf/internal/context"
@@ -13,6 +14,7 @@ import (
 	"github.com/free5gc/ngap/ngapType"
 	"github.com/free5gc/openapi/models"
 	nasMetrics "github.com/free5gc/util/metrics/nas"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 // dlUeID returns the best available UE identifier for AMF_log downlink records:
@@ -631,6 +633,12 @@ func SendRegistrationAccept(
 			amfUe.WorkerTrace.SetDLNas("RegistrationAccept", dlUeID(amfUe))
 		}
 		ngap_message.SendN2Message(amfUe, anType, nasMsg, cxtList, nil, nil, nil, nil)
+		// [AS 1216] see markRegistrationStart in internal/nas/handler.go. Cleared so
+		// that a second Accept for the same request is not counted.
+		if !amfUe.RegistrationStart.IsZero() {
+			agent.EventDone("registration", time.Since(amfUe.RegistrationStart))
+			amfUe.RegistrationStart = time.Time{}
+		}
 	}
 
 	if context.GetSelf().T3550Cfg.Enable {

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="902" viewBox="0 0 1440 902" role="img" aria-labelledby="title desc">
+<title id="title">free5GC 分布式监控与集中决策</title>
+<desc id="desc">Prometheus 逐 Pod 拉指标。独立控制器查询 Prometheus，向单个 NF 下发进程配置，向 Kubernetes API 更新工作负载副本数。每个 NF 按内存预算本地执行 GC 调节。</desc>
+<g font-family="Microsoft YaHei">
+<rect x="0" y="0" width="1440" height="902" rx="0" fill="#F4F7FA" stroke="none" stroke-width="2"/>
+<text x="48" y="57" font-size="35" font-weight="bold" fill="#12344B" text-anchor="start">free5GC  |  分布式监控与集中决策</text>
+<text x="49" y="96" font-size="21" font-weight="normal" fill="#455E72" text-anchor="start">箭头表示谁发起请求。指标、执行结果和资源状态沿原连接返回。</text>
+<text x="1100" y="58" font-size="23" font-weight="bold" fill="#1C5AAA" text-anchor="start">Kubernetes  ·  首版架构</text>
+<rect x="48" y="134" width="415" height="234" rx="14" fill="#FFFFFF" stroke="#BED6EC" stroke-width="2"/>
+<text x="76" y="176" font-size="30" font-weight="bold" fill="#1C5AAA" text-anchor="start">Prometheus</text>
+<text x="76" y="214" font-size="22" font-weight="normal" fill="#1B324A" text-anchor="start">按 Pod 发现并抓取指标</text>
+<line x1="76" y1="234" x2="434" y2="234" stroke="#D4E0E9" stroke-width="2"/>
+<text x="76" y="271" font-size="21" font-weight="normal" fill="#455E72" text-anchor="start">NF 进程与 HTTP/2 连接池</text>
+<text x="76" y="306" font-size="21" font-weight="normal" fill="#455E72" text-anchor="start">节点、容器和数据库资源</text>
+<text x="76" y="341" font-size="21" font-weight="normal" fill="#455E72" text-anchor="start">注册与会话建立的耗时、成败</text>
+<rect x="747" y="134" width="645" height="234" rx="14" fill="#12344B" stroke="none" stroke-width="2"/>
+<text x="778" y="177" font-size="29" font-weight="bold" fill="#FFFFFF" text-anchor="start">集中决策器</text>
+<text x="1012" y="176" font-size="22" font-weight="normal" fill="#D3E8F5" text-anchor="start">独立 Deployment  ·  单活</text>
+<line x1="778" y1="200" x2="1360" y2="200" stroke="#3B596D" stroke-width="2"/>
+<text x="778" y="240" font-size="21" font-weight="bold" fill="#A8D5FF" text-anchor="start">实例目录</text>
+<text x="923" y="240" font-size="21" font-weight="normal" fill="#FFFFFF" text-anchor="start">按 Pod 身份对齐指标、地址与当前配置</text>
+<text x="778" y="287" font-size="21" font-weight="bold" fill="#A8D5FF" text-anchor="start">策略模块</text>
+<text x="923" y="287" font-size="21" font-weight="normal" fill="#FFFFFF" text-anchor="start">分别计算连接池、并行度、内存和副本需求</text>
+<text x="778" y="334" font-size="21" font-weight="bold" fill="#A8D5FF" text-anchor="start">执行协调</text>
+<text x="923" y="334" font-size="21" font-weight="normal" fill="#FFFFFF" text-anchor="start">检查预算、下发命令、验证收益与回退</text>
+<text x="605" y="226" font-size="22" font-weight="bold" fill="#1C5AAA" text-anchor="middle">查询聚合指标</text>
+<line x1="489" y1="249" x2="746" y2="249" stroke="#1C5AAA" stroke-width="3"/>
+<path d="M491 240v18l-16-9z" fill="#1C5AAA"/>
+<text x="605" y="286" font-size="20" font-weight="normal" fill="#455E72" text-anchor="middle">/api/v1/query</text>
+<rect x="48" y="527" width="959" height="301" rx="14" fill="#FFFFFF" stroke="#C3D5E2" stroke-width="2"/>
+<rect x="1045" y="527" width="347" height="301" rx="14" fill="#FFFFFF" stroke="#D4C8E8" stroke-width="2"/>
+<line x1="180" y1="370" x2="180" y2="508" stroke="#1C5AAA" stroke-width="3"/>
+<path d="M171 504h18l-9 15z" fill="#1C5AAA"/>
+<text x="202" y="422" font-size="22" font-weight="bold" fill="#1C5AAA" text-anchor="start">逐个抓取</text>
+<text x="202" y="458" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">GET /metrics</text>
+<text x="202" y="488" font-size="18" font-weight="normal" fill="#455E72" text-anchor="start">建议每秒一次</text>
+<line x1="813" y1="370" x2="813" y2="508" stroke="#006B65" stroke-width="3"/>
+<path d="M804 504h18l-9 15z" fill="#006B65"/>
+<text x="543" y="422" font-size="21" font-weight="bold" fill="#006B65" text-anchor="start">直连指定 NF 的管理端口</text>
+<text x="543" y="458" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">PUT /v1/policy</text>
+<text x="543" y="488" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">GET /v1/status</text>
+<line x1="1101" y1="370" x2="1101" y2="508" stroke="#674598" stroke-width="3"/>
+<path d="M1092 504h18l-9 15z" fill="#674598"/>
+<text x="1125" y="422" font-size="22" font-weight="bold" fill="#674598" text-anchor="start">发现实例与调副本</text>
+<text x="1125" y="458" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">List / Watch</text>
+<text x="1125" y="488" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">读写 /scale</text>
+<text x="76" y="572" font-size="26" font-weight="bold" fill="#12344B" text-anchor="start">每个 NF Pod</text>
+<text x="301" y="571" font-size="21" font-weight="normal" fill="#455E72" text-anchor="start">AMF、UDM、UDR 等 Go 进程内嵌同一套库</text>
+<rect x="74" y="598" width="381" height="156" rx="14" fill="#EBF4FB" stroke="none" stroke-width="2"/>
+<rect x="472" y="598" width="509" height="156" rx="14" fill="#E8F6F1" stroke="none" stroke-width="2"/>
+<text x="94" y="635" font-size="23" font-weight="bold" fill="#1C5AAA" text-anchor="start">Monitor  ·  本地采集</text>
+<text x="94" y="680" font-size="21" font-weight="normal" fill="#1B324A" text-anchor="start">计数器与时延直方图</text>
+<text x="94" y="717" font-size="20" font-weight="normal" fill="#1B324A" text-anchor="start">实际参数、样本量与采集时间</text>
+<text x="495" y="635" font-size="23" font-weight="bold" fill="#006B65" text-anchor="start">Executor  ·  校验与执行</text>
+<text x="495" y="680" font-size="21" font-weight="normal" fill="#1B324A" text-anchor="start">按目标切换连接池，调整 GOMAXPROCS</text>
+<text x="495" y="717" font-size="20" font-weight="normal" fill="#1B324A" text-anchor="start">本地 gctuner 按实例预算更新 GOGC</text>
+<text x="76" y="798" font-size="21" font-weight="normal" fill="#455E72" text-anchor="start">业务请求沿既有 SBI 路径传输，管理组件停机时 NF 继续处理请求。</text>
+<text x="1070" y="572" font-size="25" font-weight="bold" fill="#674598" text-anchor="start">Kubernetes API</text>
+<line x1="1070" y1="596" x2="1366" y2="596" stroke="#D4E0E9" stroke-width="2"/>
+<text x="1070" y="635" font-size="21" font-weight="normal" fill="#1B324A" text-anchor="start">Pod 与 EndpointSlice</text>
+<text x="1070" y="670" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">提供地址、身份和就绪状态</text>
+<text x="1070" y="726" font-size="21" font-weight="normal" fill="#1B324A" text-anchor="start">工作负载的期望副本数</text>
+<text x="1070" y="761" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">仅对已验证分流和排空的</text>
+<text x="1070" y="794" font-size="20" font-weight="normal" fill="#455E72" text-anchor="start">工作负载开放写权限</text>
+<text x="49" y="872" font-size="21" font-weight="bold" fill="#12344B" text-anchor="start">验收顺序    目标身份匹配    →    参数实际生效    →    流量稳定    →    注册与会话建立的结果满足目标</text>
+</g>
+</svg>

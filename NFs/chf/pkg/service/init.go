@@ -22,6 +22,7 @@ import (
 	"github.com/free5gc/chf/pkg/rf"
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 var CHF *ChfApp
@@ -215,17 +216,22 @@ func (c *ChfApp) Terminate() {
 
 func (c *ChfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating CHF...")
-	c.CallServerStop()
+	// c.CallServerStop() // [AS 1216] moved below
 
 	// deregister with NRF
-	problemDetails, err := c.Consumer().SendDeregisterNFInstance()
-	if problemDetails != nil {
-		logger.MainLog.Errorf("Deregister NF instance Failed Problem[%+v]", problemDetails)
-	} else if err != nil {
-		logger.MainLog.Errorf("Deregister NF instance Error[%+v]", err)
-	} else {
-		logger.MainLog.Infof("Deregister from NRF successfully")
-	}
+	// [AS 1216] Deregister first, then let the running requests finish, then close
+	// the server. Before, the server was closed first and cut them off.
+	agent.Drain(func() {
+		problemDetails, err := c.Consumer().SendDeregisterNFInstance()
+		if problemDetails != nil {
+			logger.MainLog.Errorf("Deregister NF instance Failed Problem[%+v]", problemDetails)
+		} else if err != nil {
+			logger.MainLog.Errorf("Deregister NF instance Error[%+v]", err)
+		} else {
+			logger.MainLog.Infof("Deregister from NRF successfully")
+		}
+	})
+	c.CallServerStop()
 	logger.MainLog.Infof("CHF SBI Server terminated")
 }
 

@@ -24,6 +24,7 @@ import (
 	"github.com/free5gc/nssf/pkg/factory"
 	"github.com/free5gc/util/metrics"
 	"github.com/free5gc/util/metrics/utils"
+	"tycustom.local/autoscaler/agent" // [AS 1216]
 )
 
 type NssfApp struct {
@@ -216,7 +217,9 @@ func (a *NssfApp) Terminate() {
 
 func (a *NssfApp) terminateProcedure() {
 	logger.MainLog.Infof("Terminating NSSF...")
-	a.deregisterFromNrf()
+	// [AS 1216] also let the running requests finish before the server is closed.
+	// a.deregisterFromNrf()
+	agent.Drain(a.deregisterFromNrf)
 	a.sbiServer.Shutdown()
 	if a.metricsServer != nil {
 		a.metricsServer.Stop()
