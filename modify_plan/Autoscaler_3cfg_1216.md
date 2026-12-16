@@ -766,16 +766,17 @@ log:
 **1. 编镜像**（在能跑 docker 的机器上）：
 
 ```bash
-bash Build/build.sh NF1HTTP_alllog_autoscaler_1216v1     # NF 镜像, 和以前一样
-bash Build/build_autoscaler.sh 1216v1                    # controller 镜像, 新的
+bash Build/build_5gc_autoscaler.sh NF1HTTP_alllog_autoscaler_1216v1   # 一次编出 NF 镜像和 controller 镜像
 ```
+
+只改了一边时也可以单独编：NF 用 `Build/build.sh <tag>`，controller 用 `Build/build_autoscaler.sh <tag>`。
 
 **2. 部署**（节点上；`Free5gc_K8s_Setup.sh` 已经把脚本传到 `~` 和 `~/autoscaler/`）：
 
 ```bash
 ./deploy_newtar.sh free5gc-custom-v4.2.2-NF1HTTP_alllog_autoscaler_1216v1.tar
 ./Update_opengctrace_AMF128UDR128_32_GCon.sh
-~/autoscaler/deploy_autoscaler.sh ~/free5gc-autoscaler-1216v1.tar
+~/autoscaler/deploy_autoscaler.sh ~/free5gc-autoscaler-NF1HTTP_alllog_autoscaler_1216v1.tar
 ```
 
 **3. 先观察，再打开**：配置里默认是 `mode: observe`，只判断、只写日志，**不会改任何东西**。看日志没问题后，把 `~/autoscaler/autoscaler.yaml` 里的 `mode` 改成 `act`，运行 `~/autoscaler/apply_config.sh`。
