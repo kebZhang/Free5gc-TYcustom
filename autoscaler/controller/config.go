@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -60,6 +61,19 @@ func loadConfig(path string) (*config, *policy.Table, error) {
 	return c, table, nil
 }
 
+// fitToNode adapts the settings to a node with fewer logical CPUs than
+// gomaxprocs.initial asks for: such an NF starts with all the node has. The
+// agents refuse anything above that number.
+func (c *config) fitToNode(table *policy.Table, cpus int) {
+	for nf, v := range c.Proc.Initial {
+		if v > float64(cpus) {
+			log.Printf("gomaxprocs.initial %s: %v -> %d, this node has %d logical CPUs", nf, v, cpus, cpus)
+			c.Proc.Initial[nf] = float64(cpus)
+		}
+	}
+	table.FitTo(cpus)
+}
+
 func (c *config) check(table *policy.Table) error {
 	var errs []error
 	need := func(ok bool, format string, args ...any) {
@@ -75,7 +89,8 @@ func (c *config) check(table *policy.Table) error {
 			need(v >= min, "%s: %s=%v is below %v", name, nf, v, min)
 		}
 	}
-	need(c.Mode == "act" || c.Mode == "observe", "mode must be act or observe, not %q", c.Mode)
+	// "off" never gets here: apply_config.sh stops the controller instead.
+	need(c.Mode == "act" || c.Mode == "observe", "mode must be off, observe or act; the controller cannot run with %q", c.Mode)
 	s := c.Sampling
 	need(s.IntervalMs >= 10, "sampling.interval_ms must be at least 10")
 	need(s.TimeoutMs > 0 && s.TimeoutMs < s.IntervalMs, "sampling.timeout_ms must be between 1 and interval_ms-1")

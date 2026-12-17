@@ -6,14 +6,46 @@ set -euo pipefail
 #
 # Usage (ON the k8s node):  ~/autoscaler/apply_config.sh
 #
-# Only the controller restarts (a few seconds). No NF restarts, and connections
-# and GOMAXPROCS that were already tuned stay; ~/reset_autoscaler.sh sets them
-# back. A mistake in the file is reported here and the running controller is left
-# as it is.
+# mode: observe / act -> only the controller restarts (a few seconds). No NF
+#   restarts, and connections and GOMAXPROCS that were already tuned stay;
+#   ~/reset_autoscaler.sh sets them back. A mistake in the file is reported here
+#   and the running controller is left as it is.
+# mode: off -> sets everything the autoscaler changed back to "initial", then
+#   stops the controller. Run it without load.
 # ============================================================
 NAMESPACE="${NAMESPACE:-free5gc}"
 cd "$(dirname "${BASH_SOURCE[0]}")"
 kc() { kubectl -n "$NAMESPACE" "$@"; }
+
+# True if any NF process ever got a command from the controller. One that never
+# did (observe mode) still runs with its own start values: leave it alone.
+was_changed() {
+  local ip m
+  for ip in $(kc get pods --no-headers -o custom-columns=N:.metadata.name,IP:.status.podIP |
+    awk '$1 ~ /^free5gc-(amf|ausf|udm|udr|pcf|nrf|nssf|smf|chf)-/ && $2 != "<none>" {print $2}'); do
+    m="$(kc exec deploy/autoscaler -- wget -q -T 2 -O- "http://${ip}:7070/agent/v1/metrics" 2>/dev/null || true)"
+    if [[ "$m" == *'"last_decision":{"id":'* && "$m" != *'"last_decision":{"id":0}'* ]]; then return 0; fi
+  done
+  return 1
+}
+
+MODE="$(sed -nE 's/^mode: *"?([a-z]+).*/\1/p' autoscaler.yaml)"
+if [ "$MODE" = off ]; then
+  RESET=ok
+  if [ "$(kc get deploy autoscaler -o jsonpath='{.spec.replicas}' --ignore-not-found)" = 1 ]; then
+    if was_changed; then
+      "$HOME/reset_autoscaler.sh" || RESET=failed
+    fi
+    kc scale deploy/autoscaler --replicas=0
+    kc wait --for=delete pod -l app=autoscaler --timeout=60s
+  fi
+  echo "Autoscaler is OFF: nothing is measured, decided or logged."
+  if [ "$RESET" = failed ]; then
+    echo "WARNING: not everything is back at its initial value (see above). Restart the NFs before you measure."
+    exit 1
+  fi
+  exit 0
+fi
 
 if [ ! -s image.txt ]; then
   echo "ERROR: no controller image deployed yet. Run ./deploy_autoscaler.sh <image.tar> first."
@@ -43,4 +75,5 @@ if ! kc rollout status deploy/autoscaler --timeout=60s; then
 fi
 sleep 1
 kc logs deploy/autoscaler --tail=5
+echo "Autoscaler is ON, mode: ${MODE}"
 echo "Decisions: ${LOG_DIR}/autoscaler_decisions.txt   samples: ${LOG_DIR}/autoscaler_samples.txt"

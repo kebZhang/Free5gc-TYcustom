@@ -132,6 +132,34 @@ func TestGOMAXPROCSConfirmAndUnknown(t *testing.T) {
 	}
 }
 
+func TestFitTo(t *testing.T) {
+	tab := realTable(t)
+	tab.FitTo(128)
+	if p := tab.NFs["UDR"].Points; len(p) != 3 {
+		t.Errorf("128 CPUs: nothing should change, columns %v", p)
+	}
+	tab.FitTo(56)
+	for nf, n := range tab.NFs {
+		if len(n.Points) != 2 || n.Points[32] == nil || n.Points[56] == nil {
+			t.Errorf("56 CPUs: %s has columns %v, want 32 and 56", nf, n.Points)
+		}
+	}
+	full := realTable(t).NFs["UDR"].Points
+	const rate = 14230.2 // a measured point of column 32
+	want := interpolate(full[32], rate) + 0.75*(interpolate(full[64], rate)-interpolate(full[32], rate))
+	if got := interpolate(tab.NFs["UDR"].Points[56], rate); got < want-0.01 || got > want+0.01 {
+		t.Errorf("column 56 at %v/s = %v, want %v", rate, got, want)
+	}
+	if best, gain, ok := tab.Best("UDR", 56, 16000); !ok || best != 32 || gain <= 0 {
+		t.Errorf("UDR on 56: %d %v %v, want 32", best, gain, ok)
+	}
+	tab = realTable(t)
+	tab.FitTo(16)
+	if len(tab.NFs) != 0 {
+		t.Errorf("16 CPUs: no column fits, want no NF left: %v", tab.NFs)
+	}
+}
+
 func TestStepDown(t *testing.T) {
 	tab := realTable(t)
 	for _, c := range []struct {

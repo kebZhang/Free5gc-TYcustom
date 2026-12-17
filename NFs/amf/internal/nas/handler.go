@@ -100,7 +100,7 @@ func HandleNAS(ranUe *amf_context.RanUe, procedureCode int64, nasPdu []byte, ini
 	if accesslog.Enabled {
 		logUplinkNAS(ranUe, msg, tr, recvTime)
 	}
-	if agent.Enabled {
+	if agent.Collecting() { // [AS 1216] false while the autoscaler is off
 		markRegistrationStart(ranUe, msg, recvTime)
 	}
 

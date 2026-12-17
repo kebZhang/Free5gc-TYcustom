@@ -230,7 +230,7 @@ func handleConnection(conn *sctp.SCTPConn, bufsize uint32, handler NGAPHandler) 
 		// AMF_log is its only consumer, so with logging off it stays zero.
 		// [AS 1216] The autoscaler agent is a second one (registration latency).
 		var recvTime time.Time
-		if accesslog.Enabled || agent.Enabled {
+		if accesslog.Enabled || agent.Collecting() {
 			recvTime = time.Now()
 		}
 		if err != nil {

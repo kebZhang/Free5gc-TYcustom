@@ -10,8 +10,9 @@
 // Every value returned is counted since the process started and never reset. The
 // controller subtracts two readings, so a lost or late reading loses nothing.
 //
-// There is no background work: nobody asks, nothing runs. The port is separate
-// from :6060 (pprof, trace, forced GC, schedstat) on purpose.
+// There is no background work: nobody asks, nothing runs. The counters on the
+// request path follow the same rule, see Collecting. The port is separate from
+// :6060 (pprof, trace, forced GC, schedstat) on purpose.
 package agent
 
 import (
@@ -30,6 +31,8 @@ import (
 // Enabled is the compile-time switch of the agent, independent of
 // accesslog.Enabled. false: nothing listens on :7070, AMF takes no registration
 // timestamps, and every target NF keeps one connection.
+// To turn the autoscaler off without building anything: "mode: off" in
+// autoscaler/config/autoscaler.yaml, see Collecting.
 const Enabled = true
 
 // listenAddr must match sampling.agent_port in autoscaler/config/autoscaler.yaml.
@@ -55,7 +58,47 @@ var (
 	last     lastDecision
 
 	retiring atomic.Bool
+
+	collecting  atomic.Bool
+	askedMu     sync.Mutex // guards the next two
+	lastAsked   time.Time
+	expireTimer *time.Timer
 )
+
+// collectFor is how long the NF goes on measuring after the last time the
+// controller read the counters. Not a constant only because of the test.
+var collectFor = 5 * time.Second
+
+// Collecting reports whether a controller is reading the counters. Only then are
+// send-lock waits and registration latencies measured: the first reading turns it
+// on, and collectFor after the last one it goes off again. "mode: off" therefore
+// needs no command to the NFs, it just stops the controller; no command can get
+// lost, and an NF that restarts does not have to be told again.
+//
+// Requests received are counted all the time, because Drain needs that number too.
+func Collecting() bool { return collecting.Load() }
+
+// asked notes that the counters are being read, and reports whether they were
+// already being collected before.
+func asked() (before bool) {
+	askedMu.Lock()
+	defer askedMu.Unlock()
+	lastAsked = time.Now()
+	if expireTimer == nil {
+		expireTimer = time.AfterFunc(collectFor, expire)
+	} else {
+		expireTimer.Reset(collectFor)
+	}
+	return collecting.Swap(true)
+}
+
+func expire() {
+	askedMu.Lock()
+	defer askedMu.Unlock()
+	if time.Since(lastAsked) >= collectFor { // otherwise somebody asked just now
+		collecting.Store(false)
+	}
+}
 
 type lastDecision struct {
 	ID   int64  `json:"id"` // 0: no command executed since the process started
@@ -99,6 +142,7 @@ type metricsReply struct {
 	NF            string                 `json:"nf"`
 	BootID        string                 `json:"boot_id"`
 	UptimeNs      int64                  `json:"uptime_ns"`
+	Collecting    bool                   `json:"collecting"` // before this reading, which turns it on
 	LastDecision  lastDecision           `json:"last_decision"`
 	GOMAXPROCS    int                    `json:"gomaxprocs"`
 	ReqCount      uint64                 `json:"req_count"`
@@ -114,12 +158,14 @@ type metricsReply struct {
 }
 
 func handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	before := asked()
 	m := metricsReply{
-		NF:     opts.NF,
-		BootID: bootID,
-		HTTP:   peerSnapshot(),
-		Event:  eventSnapshot(),
-		Series: map[string][]float64{},
+		NF:         opts.NF,
+		BootID:     bootID,
+		Collecting: before,
+		HTTP:       peerSnapshot(),
+		Event:      eventSnapshot(),
+		Series:     map[string][]float64{},
 	}
 	m.SchedTotalSec, m.GCCycles = readRuntime()
 	m.CPUSec = cpuSeconds()

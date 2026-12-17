@@ -35,7 +35,7 @@ func newH2CServer(t *testing.T, h http.HandlerFunc) string {
 	return ln.Addr().String()
 }
 
-func h2cTransport(counters func(string) (*atomic.Int64, *atomic.Int64)) *Transport {
+func h2cTransport(counters func(string) (*atomic.Bool, *atomic.Int64, *atomic.Int64)) *Transport {
 	return &Transport{
 		AllowHTTP:    true,
 		LockCounters: counters,
@@ -47,11 +47,12 @@ func h2cTransport(counters func(string) (*atomic.Int64, *atomic.Int64)) *Transpo
 
 func TestAutoscaleCounters(t *testing.T) {
 	host := newH2CServer(t, func(w http.ResponseWriter, r *http.Request) { io.Copy(io.Discard, r.Body) })
+	var on atomic.Bool
 	var wait, reqs atomic.Int64
 	var asked []string
-	tr := h2cTransport(func(addr string) (*atomic.Int64, *atomic.Int64) {
+	tr := h2cTransport(func(addr string) (*atomic.Bool, *atomic.Int64, *atomic.Int64) {
 		asked = append(asked, addr)
-		return &wait, &reqs
+		return &on, &wait, &reqs
 	})
 	defer tr.CloseIdleConnections()
 	c := &http.Client{Transport: tr}
@@ -65,32 +66,44 @@ func TestAutoscaleCounters(t *testing.T) {
 		}
 		res.Body.Close()
 	}
+	// queue10 holds the lock of the only connection while 10 requests arrive, so
+	// that every one of them has to queue.
+	queue10 := func() {
+		cc := tr.connPool().(*clientConnPool).conns[host][0]
+		cc.reqHeaderMu <- struct{}{}
+		var wg sync.WaitGroup
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go func() { defer wg.Done(); do() }()
+		}
+		time.Sleep(100 * time.Millisecond)
+		<-cc.reqHeaderMu
+		wg.Wait()
+	}
+
+	// Switched off: the same connection, nothing counted.
+	do()
+	queue10()
+	if reqs.Load() != 0 || wait.Load() != 0 {
+		t.Errorf("switched off: %d requests, waited %v; want nothing counted", reqs.Load(), time.Duration(wait.Load()))
+	}
+
+	on.Store(true)
 	for i := 0; i < 5; i++ {
 		do()
 	}
 	if reqs.Load() != 5 || wait.Load() != 0 {
 		t.Errorf("one at a time: %d requests, waited %v; want 5 and no wait", reqs.Load(), time.Duration(wait.Load()))
 	}
-
-	// Hold the lock of the only connection: every request now has to queue.
-	cc := tr.connPool().(*clientConnPool).conns[host][0]
-	cc.reqHeaderMu <- struct{}{}
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() { defer wg.Done(); do() }()
-	}
-	time.Sleep(100 * time.Millisecond)
-	<-cc.reqHeaderMu
-	wg.Wait()
+	queue10()
 	if n := reqs.Load(); n != 15 {
 		t.Errorf("%d requests counted, want 15", n)
 	}
 	if w := time.Duration(wait.Load()); w < 400*time.Millisecond || w > 5*time.Second {
 		t.Errorf("10 requests queued for up to 100 ms each, total wait %v", w)
 	}
-	if n := InboundRequests() - before; n != 15 {
-		t.Errorf("server counted %d requests, want 15", n)
+	if n := InboundRequests() - before; n != 26 {
+		t.Errorf("server counted %d requests, want all 26, switched off or on", n)
 	}
 	if len(asked) != 1 || asked[0] != host {
 		t.Errorf("LockCounters called with %v, want once with %s", asked, host)

@@ -77,7 +77,7 @@ func TestPeerForIsOnePerTarget(t *testing.T) {
 
 func TestMetrics(t *testing.T) {
 	reset()
-	wait, reqs := LockCounters("udr:8000")
+	_, wait, reqs := LockCounters("udr:8000")
 	wait.Add(5000)
 	reqs.Add(2)
 	EventStarted("registration")
@@ -105,6 +105,45 @@ func TestMetrics(t *testing.T) {
 	}
 	if m.SchedTotalSec <= 0 {
 		t.Errorf("sched_total_sec: %v", m.SchedTotalSec)
+	}
+}
+
+// Reading the counters is what switches the collection on, and it goes off by
+// itself when nobody reads them any more.
+func TestCollectsOnlyWhileSomebodyReads(t *testing.T) {
+	reset()
+	setCollectFor := func(d time.Duration) { // and drop what earlier readings left behind
+		askedMu.Lock()
+		defer askedMu.Unlock()
+		if expireTimer != nil {
+			expireTimer.Stop()
+		}
+		expireTimer, collectFor = nil, d
+		collecting.Store(false)
+	}
+	defer setCollectFor(collectFor)
+	setCollectFor(200 * time.Millisecond)
+
+	on, _, _ := LockCounters("udr:8000")
+	if Collecting() || on.Load() {
+		t.Fatal("a fresh process must not collect")
+	}
+	if get(t).Collecting {
+		t.Error("the first reading must say that nothing was collected before it")
+	}
+	for i := 0; i < 8; i++ { // read every 50 ms, longer than collectFor in total
+		time.Sleep(50 * time.Millisecond)
+		if !Collecting() || !on.Load() || !get(t).Collecting {
+			t.Fatalf("reading %d: not collecting", i)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	if Collecting() || on.Load() {
+		t.Error("still collecting although nobody reads")
+	}
+	get(t)
+	if !Collecting() {
+		t.Error("a new reading must switch it on again")
 	}
 }
 

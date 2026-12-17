@@ -44,10 +44,10 @@ func (p *Peer) NextSlot() int {
 
 // LockCounters is what the HTTP/2 transport asks for once per new connection
 // (http2.Transport.LockCounters); from then on the connection adds to them
-// directly.
-func LockCounters(hostport string) (waitNs, reqs *atomic.Int64) {
+// directly, as long as on is true (see Collecting).
+func LockCounters(hostport string) (on *atomic.Bool, waitNs, reqs *atomic.Int64) {
 	p := PeerFor(hostport)
-	return &p.waitNs, &p.reqs
+	return &collecting, &p.waitNs, &p.reqs
 }
 
 type peerMetrics struct {

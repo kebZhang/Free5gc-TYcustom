@@ -3,6 +3,7 @@ package policy
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"sort"
 )
@@ -41,6 +42,41 @@ func LoadTable(path string) (*Table, error) {
 		}
 	}
 	return t, nil
+}
+
+// FitTo prepares the table for a node with this many logical CPUs. Columns above
+// that number go away: no process may be told to use them. The number itself
+// becomes a column, estimated on a straight line between the two measured columns
+// around it (56 CPUs: between 32 and 64), so that an NF running with it can still
+// be compared. An NF whose columns are all above it has no data here and is
+// dropped, so its GOMAXPROCS is never changed.
+func (t *Table) FitTo(cpus int) {
+	for nf, n := range t.NFs {
+		below, above := 0, 0 // the nearest columns, 0 = none
+		for procs := range n.Points {
+			if procs <= cpus {
+				below = max(below, procs)
+			} else if above == 0 || procs < above {
+				above = procs
+			}
+		}
+		if above == 0 {
+			continue
+		}
+		if below != 0 && below != cpus {
+			lo, hi := n.Points[below], n.Points[above]
+			share := float64(cpus-below) / float64(above-below)
+			var pts [][2]float64
+			for _, p := range lo {
+				pts = append(pts, [2]float64{p[0], p[1] + share*(interpolate(hi, p[0])-p[1])})
+			}
+			n.Points[cpus] = pts
+		}
+		maps.DeleteFunc(n.Points, func(procs int, _ [][2]float64) bool { return procs > cpus })
+		if len(n.Points) == 0 {
+			delete(t.NFs, nf)
+		}
+	}
 }
 
 // Best returns the GOMAXPROCS with the lowest latency at this request rate and

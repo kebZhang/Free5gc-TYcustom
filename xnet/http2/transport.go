@@ -195,8 +195,9 @@ type Transport struct {
 	// [AS 1216] LockCounters, if non-nil, is called once for every connection
 	// dialled, with the "host:port" it was dialled for. Each request sent on that
 	// connection then adds its wait for the connection's reqHeaderMu (ns) to the
-	// first counter and 1 to the second. Independent of RecvWholeResp.
-	LockCounters func(addr string) (waitNs, reqs *atomic.Int64)
+	// first counter and 1 to the second, but only while on is true. Independent of
+	// RecvWholeResp.
+	LockCounters func(addr string) (on *atomic.Bool, waitNs, reqs *atomic.Int64)
 
 	// t1, if non-nil, is the standard library Transport using
 	// this transport. Its settings are used (but not its
@@ -340,7 +341,8 @@ type ClientConn struct {
 	singleUse     bool                 // whether being used for a single http.Request
 	getConnCalled bool                 // used by clientConnPool
 
-	// [AS 1216] see Transport.LockCounters; both nil when it is not set.
+	// [AS 1216] see Transport.LockCounters; all nil when it is not set.
+	lockCountOn          *atomic.Bool
 	lockWaitNs, lockReqs *atomic.Int64
 
 	// readLoop goroutine fields:
@@ -755,10 +757,10 @@ func (t *Transport) dialClientConn(ctx context.Context, addr string, singleUse b
 	}
 	// [AS 1216] was: return t.newClientConn(tconn, singleUse)
 	// Nobody else knows cc yet except its read loop, which never looks at these
-	// two fields, so plain assignments are enough.
+	// fields, so plain assignments are enough.
 	cc, err := t.newClientConn(tconn, singleUse)
 	if err == nil && t.LockCounters != nil {
-		cc.lockWaitNs, cc.lockReqs = t.LockCounters(addr)
+		cc.lockCountOn, cc.lockWaitNs, cc.lockReqs = t.LockCounters(addr)
 	}
 	return cc, err
 }
@@ -1482,10 +1484,12 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 	// [AS 1216] The wait for reqHeaderMu, for Transport.LockCounters. When the lock
 	// is free the wait is zero and the clock is not read. A request that has to
 	// queue reads it here and once more when it gets the lock; the sum is updated
-	// after the release, below.
+	// after the release, below. Nothing of this while the autoscaler is off; the
+	// switch is read once, so a request is counted completely or not at all.
+	countLock := cc.lockCountOn != nil && cc.lockCountOn.Load()
 	var lockWaitStart time.Time
 	var lockWait time.Duration
-	if cc.lockReqs != nil && len(cc.reqHeaderMu) != 0 {
+	if countLock && len(cc.reqHeaderMu) != 0 {
 		lockWaitStart = time.Now()
 	}
 	select {
@@ -1595,7 +1599,7 @@ func (cs *clientStream) writeRequest(req *http.Request, streamf func(*clientStre
 	}
 	// [AS 1216] Not on the error path above: that request is retried on another
 	// connection and would be counted twice.
-	if cc.lockReqs != nil {
+	if countLock {
 		cc.lockWaitNs.Add(int64(lockWait))
 		cc.lockReqs.Add(1)
 	}

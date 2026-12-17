@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"k8s.io/client-go/kubernetes"
@@ -33,6 +34,7 @@ func main() {
 		log.Print("config ok")
 		return
 	}
+	cfg.fitToNode(table, runtime.NumCPU()) // the NFs run on the same node
 	rc, err := rest.InClusterConfig()
 	if err != nil {
 		log.Fatalf("kubernetes: %v", err)

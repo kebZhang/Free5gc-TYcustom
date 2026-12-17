@@ -9,6 +9,9 @@ set -euo pipefail
 #
 # Usage (ON the k8s node, without load):  ~/reset_autoscaler.sh
 #
+# With mode: off there is nothing to do, apply_config.sh did it when it switched
+# the autoscaler off.
+#
 # No NF restarts; UE data and logs stay. Logs of the extra pods that go away are
 # copied to ~/autoscaler/removed_logs/<pod>/ first.
 # Exits 1 if anything did not get back to its initial value.
@@ -20,6 +23,10 @@ kc() { kubectl -n "$NAMESPACE" "$@"; }
 if ! kc get deploy autoscaler >/dev/null 2>&1; then
   echo "ERROR: the autoscaler is not deployed in namespace ${NAMESPACE}"
   exit 1
+fi
+if [ "$(kc get deploy autoscaler -o jsonpath='{.spec.replicas}')" = 0 ]; then
+  echo "The autoscaler is off: nothing to reset."
+  exit 0
 fi
 
 # Every pod of an NF except its oldest one is going to be removed.

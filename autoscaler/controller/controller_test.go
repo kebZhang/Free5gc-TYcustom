@@ -346,6 +346,35 @@ func TestNewProcessGetsInitialValues(t *testing.T) {
 	}
 }
 
+// A node with 56 logical CPUs: AMF and UDR start with 56 instead of 128, reset
+// goes back to 56, and the UDR can still be brought down from there.
+func TestFewerCPUsThanInitial(t *testing.T) {
+	w := newWorld(t, func(c *config) { c.Proc.MinGainMsPerUE["UDR"] = 0.5 })
+	w.cfg.fitToNode(w.table, 56)
+	nfs := map[string]*fakeNF{"AMF": w.add("AMF", 128), "UDR": w.add("UDR", 128), "UDM": w.add("UDM", 32)}
+	want := map[string]int{"AMF": 56, "UDR": 56, "UDM": 32}
+	w.rounds(3)
+	for nf, f := range nfs {
+		if procs, _, _ := f.get(); procs != want[nf] {
+			t.Errorf("%s starts with %d, want %d", nf, procs, want[nf])
+		}
+	}
+	nfs["UDR"].reqs = 1600 // 16.0k/s
+	w.rounds(15)
+	if procs, _, _ := nfs["UDR"].get(); procs != 32 {
+		t.Errorf("UDR at 16000 requests/s runs with %d, want 32", procs)
+	}
+	rep := w.c.reset(context.Background())
+	if !rep.OK {
+		t.Errorf("reset: %+v", rep)
+	}
+	for _, r := range rep.NFs {
+		if r.GOMAXPROCS != want[r.NF] {
+			t.Errorf("after the reset %s has %d, want %d", r.NF, r.GOMAXPROCS, want[r.NF])
+		}
+	}
+}
+
 func TestConnectionsRampAndAreLogged(t *testing.T) {
 	w := newWorld(t, nil)
 	udm := w.add("UDM", 32)
@@ -742,7 +771,7 @@ func TestConfigErrors(t *testing.T) {
 		{"{AMF: 128, UDR: 128, default: 32}", "{AMF: 128, UDR: 48, default: 32}", "not a column"},
 		{"{AMF: 128, UDR: 128, default: 32}", "{AMF: 128, UDRR: 128, default: 32}", "unknown NF"},
 		{"timeout_ms: 80", "timeout_ms: 100", "timeout_ms"},
-		{"mode: observe", "mode: on", "mode"},
+		{"mode: act", "mode: on", "mode"},
 		{"{default: 6}", "{UDM: 6}", "no default"},
 		{"", "", ""},
 	} {

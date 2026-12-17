@@ -1,6 +1,6 @@
 # 控制面 NF 自动调整三种资源（HTTP 连接数 / GOMAXPROCS / instance 数）—— 需求文档（1216）
 
-> **状态：第 8 版，代码已实现（12-16），未提交，镜像未出，还没上集群。** 基于 HEAD `2e5cfae`。想快速看懂怎么实现，读第 3.1 节；怎么用，读第 12 节；测过什么，读第 13 节。
+> **状态：第 8 版，代码已实现并提交（12-16），两个 `NF1HTTP_alllog_autoscaler_1216` 镜像已编出，还没上集群。总开关 `mode: off` 是之后加的，NF 那部分要重编镜像才有。**想快速看懂怎么实现，读第 3.1 节；怎么用，读第 12 节；测过什么，读第 13 节。
 > 和 12-14 的 `autoscaler_design_zh.md`、`autoscaler_architecture_zh.md` 不一致的地方，以本文为准。主要区别：控制器直接拉 agent，不经过 Prometheus；不做 GC；GOMAXPROCS 查离线表。
 >
 > 文中的标记：
@@ -35,7 +35,7 @@
 | 4 | 缩容条件用 N−1 | 6.5 |
 | 5 | HTTP 连接只加不减 | 6.1 |
 | 6 | 这一版不做 GOGC | 2.2 |
-| 7 | 初值：每对 NF 1 条 HTTP 连接；GOMAXPROCS 为 AMF 128、**UDR 128**、其他 NF 32。UDR 在正式部署时也用 128，为了持续观察它能不能自己调到 32 | 6.1、6.3 |
+| 7 | 初值：每对 NF 1 条 HTTP 连接；GOMAXPROCS 为 AMF 128、**UDR 128**、其他 NF 32。UDR 在正式部署时也用 128，为了持续观察它能不能自己调到 32。**节点的逻辑核少于 128 时，AMF 和 UDR 的初值改用节点的逻辑核数**（例如 56） | 6.1、6.3 |
 | 8 | 所有可调的值放进单独的配置文件 | 7 |
 | 9 | controller 收集数据用单独的端口和接口，和现有的 `:6060`（pprof、trace、手动 GC、schedstat）分开 | 4.3 |
 | 10 | 给某个 NF 加 instance 之前，如果表里的最优档比它当前的 GOMAXPROCS 小，并且每个 UE 能省 > 0.1 ms，先降到那一档，不加 instance | 6.4 |
@@ -48,6 +48,7 @@
 | 17 | 日志和 profiling 保持打开，和现有阈值的测试条件一致 | 10 |
 | 18 | AMF 多记一个注册时延的分布（固定分桶），以后能算 p95 / p99。只记录，不参与决策 | 4.1 |
 | 19 | 做 PDU 之前要处理 SMF：两个 SMF pod 的 PFCP NodeID 相同，UPF 会删掉原来的全部会话（[association.go:31](../NFs/upf/internal/pfcp/association.go#L31)）。只测注册不会触发 | 11 |
+| 20 | 整个 autoscaler 只用一个总开关 `mode`。`off` = 完全不用：不采集、不判断、不写日志，一起关，不分开控制 | 4.1、7、12 |
 
 ---
 
@@ -181,6 +182,8 @@
 | `gc_cycles` | GC 次数 | `runtime/metrics` | 新加。**只记录，不参与决策** |
 
 **等锁时间怎么测才便宜**【补充】：先试着直接拿锁；拿到了，等待就是 0，不读时钟。拿不到才读两次时钟并等待。放锁之后再累加，锁里面不做累加。空闲时每个请求只多两次原子加。
+
+**只在有人读的时候才采集**：controller 第一次来读时，agent 开始统计等锁时间和注册时延；5 s 没有人读，就自己停下。所以 `mode: off` 只要停掉 controller，不需要给 NF 发指令，NF 重启后也不用再关一次。返回里的 `collecting` 表示这次读之前是否在采集。例外：`req_count` 一直在数（每个请求几次原子加），因为 NF 退出前要靠它判断请求是否处理完（6.5）。
 
 **"目标 NF"怎么区分**：按请求地址里的 `host:port`，例如 `free5gc-udr-sbi:8000`，和现在连接池用的键一致。AUSF 会有两种地址（Service 名和 pod IP，见 6.4），按两个目标分别计数、分别加连接。
 
@@ -325,7 +328,7 @@ controller 重启后先读各 agent 的当前值再开始判断，不需要把�
 
 - 改连接数、GOMAXPROCS：发给对应的 agent。失败重试 1 次；仍失败就等下一轮重新判断。下一轮会拉到实际值，所以不会越改越偏。
 - 改 instance 数：PATCH `deployments/free5gc-<nf>/scale`。
-- 两种运行模式【补充】：`observe` 只判断、只写日志，不下发；`act` 真正下发。第一次上线先用 `observe`。
+- 两种运行模式【补充】：`observe` 只判断、只写日志，不下发；`act` 真正下发。默认是 `act`（12-16 定）。
 
 ### 5.5 日志
 
@@ -379,6 +382,8 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 3. 每个 NF 的 HTTP 连接数改回 1 条，GOMAXPROCS 改回初值（AMF 128、UDR 128、其他 32）。多出来的连接不再分配请求，空闲 500 ms 后自己断开；
 4. 清空 controller 里的计数和冷却期，恢复自动调整，在决策日志里写一行 `reset`，方便分清是哪一轮实验；
 5. 脚本打印每个 NF 复位后的 instance 数、GOMAXPROCS 和连接数。有一项不对就报错退出。
+
+`mode: off` 时不需要复位，脚本会直接说明并退出。
 
 它不重启 NF，也不清 UE 数据和旧日志。要在没有负载时运行。运行前会先把多余 pod 的日志拷出来（5.5 节）。
 
@@ -484,7 +489,11 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 - 表的第一行对应 RQ1000：UDR 约 10k 请求/s、UDM 约 8k、AUSF 约 2k、PCF 约 1k。低于这个速率时保持当前值，也就是初值：UDR 是 128，其他是 32。
 - 表的横轴是**单个 instance** 的速率，所以加 instance 后，每个 instance 按自己实际收到的速率查表，不需要特殊处理。
 
-用这条规则在表的范围内从低到高扫一遍速率，结果是：
+**节点逻辑核少于 128 时**（例如 c6320 是 56）：controller 启动时把初值和表都按核数调整。初值超过核数的改成核数；表里超过核数的档（64、128）去掉，再加一档等于核数的，数值在相邻两档之间按直线估算（56 用 32 和 64 估）。这样 UDR 从 56 开始也能和 32 比较。56 这一档是估出来的，而且整张表是在 128 核的 r6525 上测的，在别的机器上只能当参考，准确的做法是在那台机器上重新建表。
+
+按现在的表，56 核时 UDR 换到 32 最多省 0.62 ms，**达不到 1 ms 的界线，所以不会自己改**；只有准备加 instance 之前会先降到 32（约 12.2k 请求/s 起，见 6.4）。想看它自己调，把 `min_gain_ms_per_ue` 写成 `{default: 1, UDR: 0.5}`。
+
+128 核时，用这条规则在表的范围内从低到高扫一遍速率，结果是：
 
 | NF | 初值 | 结果 |
 |---|---|---|
@@ -619,7 +628,7 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 # 在节点上改 ~/autoscaler/autoscaler.yaml, 然后执行 ~/autoscaler/apply_config.sh
 # 只重启 controller, 不重启任何 NF, 已经调好的连接数和 GOMAXPROCS 也不会被重置。
 
-mode: observe                  # observe = 只判断、只写日志; act = 真正下发
+mode: act                      # 总开关: off = 完全不用 (不采集、不判断、不写日志); observe = 采集、判断、写日志, 但不改任何东西; act = 真正下发 (默认)
 
 sampling:
   interval_ms: 100             # 多久向所有 instance 拉一次数据, 也就是一个"窗口"的长度
@@ -637,7 +646,7 @@ http_conn:                     # 规则见 6.1
 
 gomaxprocs:                    # 规则见 6.3
   enabled: true
-  initial: {AMF: 128, UDR: 128, default: 32}
+  initial: {AMF: 128, UDR: 128, default: 32}   # 节点逻辑核比它少时, 用节点的逻辑核数
   table_file: gomaxprocs_table.json   # 离线表; 表里没有的 NF 不调
   decide_interval_ms: 500      # 多久查一次表, 要是 interval_ms 的整数倍
   min_gain_ms_per_ue: {default: 1}    # 每个 UE 至少省这么多才改; 可以单独写某个 NF, 例如 UDR: 0.5
@@ -672,10 +681,11 @@ log:
 ```
 
 - **怎么生效**：`~/autoscaler/apply_config.sh` 先让 controller 检查这个文件和离线表，没问题才更新 ConfigMap、重启 controller。有错就直接报出来，正在运行的 controller 不受影响。
+- **`mode: off` 怎么生效**：`apply_config.sh` 先看有没有 NF 收到过指令；有就先调用 `~/reset_autoscaler.sh` 恢复初值，再把 controller 的副本数改成 0。没有收到过（一直是 observe）就不动 NF 的当前值。再改回 `observe` / `act` 并运行同一个脚本就重新启用。
 - **`enabled: false` 也会发初值**，只是之后不再调整。所以"固定 8 条连接 + 固定 32"这种对照组，改 `http_conn.enabled: false`、`http_conn.initial: 8` 和 `gomaxprocs` 的对应两项就行，不用重编镜像。
 - **写错了怎么办**：controller 启动时检查。字段名拼错、数值超范围、`decide_interval_ms` 不是 `interval_ms` 的整数倍，都直接报错退出，不会悄悄用默认值。
 - **改 `interval_ms` 时要注意**：`windows_over`、`windows` 这些是按窗口个数算的。窗口从 100 ms 改成 200 ms，"3 个窗口"就从 300 ms 变成 600 ms。
-- **GOMAXPROCS 初值**：pod 的环境变量也要设成同样的值，否则启动时会多一次 STW。现有的 values 文件和 Update 脚本里 UDR 都是 32，所以新加了 `Update_opengctrace_AMF128UDR128_32_GCon.sh`。两边不一致时以这个配置文件为准。
+- **GOMAXPROCS 初值**：pod 的环境变量也要设成同样的值，否则启动时会多一次 STW。现有的 values 文件和 Update 脚本里 UDR 都是 32，所以新加了 `Update_opengctrace_AMF128UDR128_32_GCon.sh`。它也按节点的逻辑核数（`nproc`）封顶，和 controller 一致。两边不一致时以这个配置文件为准。
 - **不在这个文件里的**：NF 停止时的等待时间（6.5 节的 1 s 和 10 s）。它在 NF 进程里执行，controller 不在时也要能用，所以是 agent 里的常量。
 
 来源：除了下面几项是我补的默认值，其余都来自你的需求。补的是：`timeout_ms`、`agent_port`、`min_requests_per_window`、`confirm_rounds`、`wait_pod_ready`、`pod_ready_timeout_s`、`cooldown_s`、`baseline_ms` 的数值、`mode`。
@@ -779,7 +789,9 @@ bash Build/build_5gc_autoscaler.sh NF1HTTP_alllog_autoscaler_1216v1   # 一次�
 ~/autoscaler/deploy_autoscaler.sh ~/free5gc-autoscaler-NF1HTTP_alllog_autoscaler_1216v1.tar
 ```
 
-**3. 先观察，再打开**：配置里默认是 `mode: observe`，只判断、只写日志，**不会改任何东西**。看日志没问题后，把 `~/autoscaler/autoscaler.yaml` 里的 `mode` 改成 `act`，运行 `~/autoscaler/apply_config.sh`。
+**3. 部署完就是开启的**：默认 `mode: act`，controller 一启动就采集、判断、写日志，并真的调整资源。只想看它会怎么判断、不想让它动手时，把 `~/autoscaler/autoscaler.yaml` 里的 `mode` 改成 `observe`，运行 `~/autoscaler/apply_config.sh`。
+
+**不想用 autoscaler 时**：把 `mode` 改成 `off`，在没有负载时运行同一个 `~/autoscaler/apply_config.sh`。采集、判断、写日志一起关掉。
 
 **4. 每轮实验之间**：先收日志，再运行 `~/reset_autoscaler.sh`。
 
@@ -800,5 +812,7 @@ bash Build/build_5gc_autoscaler.sh NF1HTTP_alllog_autoscaler_1216v1   # 一次�
 | 真实连接池 + 真实 agent 端口 | 1 / 4 / 8 / 1 条连接下，200 个请求正好平均分到对应数量的连接上，计数准确 |
 | 真实的 UDM、UDR、AUSF 程序（WSL） | `:7070` 和 `:6060` 互不影响，改 GOMAXPROCS 生效，旧编号的指令被拒绝，UDM 停止用时约 2 s |
 | 节点上的脚本 | 用假的 kubectl / docker 跑过复位和应用配置，含失败情况 |
+| 节点逻辑核少于初值 | 真实 agent + 真实 controller，在 16 核的机器上用正式配置：初值 128 → 16 下发成功，连接照常增加，复位成功（改之前整条指令会被拒绝，复位失败）。56 核用假 NF 测过初值、调整和复位。Update 脚本用假命令跑过 16 / 56 / 128 / 256 核 |
+| 总开关 `mode: off` | 脚本用假的 kubectl 跑了 9 种情况（从未部署、observe→off、act→off、重复关、复位失败、写错等）。另外用真实 agent + 真实 controller + 每秒 4000 个请求：controller 没开时等锁计数为 0，开始读就逐个计数，停掉约 5 s 后又回到 0，没有失败的请求 |
 
-**还没有测的**：docker 构建（本机没有 docker）、真实集群、AMF 的注册时延（WSL 不支持 SCTP，只做了编译和代码检查）。第 10 节的步骤 2 就是用来核对这些的。
+**还没有测的**：真实集群、AMF 的注册时延（WSL 不支持 SCTP，只做了编译和代码检查）。第 10 节的步骤 2 就是用来核对这些的。
