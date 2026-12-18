@@ -40,6 +40,9 @@ type controller struct {
 	resetCh   chan chan resetReport
 	resetDone chan resetReport
 	opDone    chan error
+
+	gcResetCh   chan chan gcResetReport // [GCT 1218] POST /gctuner/reset
+	gcResetDone chan gcResetReport
 	// --------------------------------------------------------------------------
 	n         int64 // rounds so far; "round" in every line of both log files
 	instances map[string]*instance
@@ -52,6 +55,8 @@ type controller struct {
 	lastAlert  time.Time
 	resetting  bool
 	resetReply chan resetReport
+
+	gc gcState // [GCT 1218] gctuner.go
 }
 
 // instance is everything remembered about one NF process: the "one controller
@@ -69,6 +74,15 @@ type instance struct {
 	peers   map[string]*policy.PeerState
 	proc    policy.ProcState
 	leaving bool // being removed by a scale-in
+
+	// [GCT 1218] gctuner, from the newest reading (takeGC).
+	read       bool          // answered at least once
+	configured bool          // its initial command was carried out (last_decision.id != 0)
+	tuner      *agentGCTuner // nil: agent without gctuner
+	heapLive   uint64        // live heap at the end of its last GC
+	heapMax    uint64        // largest heapLive since the last allocation
+	cmdRound   int64         // round of the last command sent to it
+	gcOffSent  bool          // "switch the tuner off" already sent to this process
 }
 
 // window is what one instance did between two readings.
@@ -85,7 +99,9 @@ func newController(cfg *config, table *policy.Table, cl cluster, decisions, samp
 		cpu: &cpuMeter{path: "/proc/stat"}, now: time.Now,
 		decisions: decisions, samples: samples,
 		resetCh: make(chan chan resetReport), resetDone: make(chan resetReport, 1), opDone: make(chan error, 1),
+		gcResetCh: make(chan chan gcResetReport), gcResetDone: make(chan gcResetReport, 1),
 		instances: map[string]*instance{}, services: map[string]*service{},
+		gc: gcState{pending: map[string]pendingGC{}},
 	}
 	c.agentURL = func(p pod) string { return fmt.Sprintf("http://%s:%d", p.IP, cfg.Sampling.AgentPort) }
 	for _, nf := range nfNames {
@@ -107,6 +123,8 @@ func (c *controller) run(ctx context.Context) {
 			c.round(ctx)
 		case reply := <-c.resetCh:
 			c.beginReset(ctx, reply)
+		case reply := <-c.gcResetCh:
+			c.beginGCReset(ctx, reply)
 		}
 	}
 }
@@ -150,6 +168,8 @@ func (c *controller) round(ctx context.Context) {
 	select {
 	case rep := <-c.resetDone:
 		c.endReset(rep)
+	case rep := <-c.gcResetDone:
+		c.endGCReset(rep)
 	default:
 	}
 	if s := c.latest.Load(); s != nil {
@@ -190,8 +210,9 @@ func (c *controller) round(ctx context.Context) {
 	if free, ok := c.cpu.free(); ok {
 		c.cpuFree = keepLast(append(c.cpuFree, free), c.cfg.Instance.ScaleOut.Windows)
 	}
-	if !c.resetting {
+	if !c.resetting && !c.gc.resetting {
 		c.decideInstances(ctx)
+		c.decideGC(ctx) // [GCT 1218] last: it waits for rounds in which nothing else was sent
 	}
 	c.logRound()
 }
@@ -251,6 +272,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	}
 	if in.boot != m.BootID { // first contact, or the process restarted
 		*in = instance{pod: in.pod, boot: m.BootID, prev: m, procs: in.procs, ngap: in.ngap, conns: in.conns, peers: map[string]*policy.PeerState{}}
+		in.takeGC(m)
 		// An id of 0 means nobody has configured this process yet. Otherwise only
 		// the controller restarted, and what was tuned stays.
 		if m.LastDecision.ID == 0 && !c.resetting {
@@ -258,6 +280,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 		}
 		return
 	}
+	in.takeGC(m)
 	prev := in.prev
 	w := window{
 		dt:       time.Duration(m.UptimeNs - prev.UptimeNs),
@@ -278,7 +301,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	now.LatencyMs += float64(e.LatencyNs-pe.LatencyNs) / 1e6
 
 	peers := map[string]peerLine{}
-	if !c.resetting {
+	if !c.resetting && !c.gc.resetting {
 		peers = c.tune(ctx, in, m, prev)
 	}
 	c.logInstance(in, m, prev, w, peers, f)
@@ -369,17 +392,22 @@ func (in *instance) perSecond(k int, value func(window) float64) float64 {
 }
 
 // initialCommand sets a process to the "initial" values of the config file.
-func (c *controller) initialCommand(nf, boot string, peers map[string]int) (cmd agentCommand, procs, conns int) {
+// [GCT 1218] With withGC (its agent has a gctuner) that includes no tuner, GOGC
+// back at the process's start value; the allocation switches it on again.
+func (c *controller) initialCommand(nf, boot string, peers map[string]int, withGC bool) (cmd agentCommand, procs, conns int) {
 	procs, conns = int(c.cfg.Proc.Initial.Get(nf)), c.cfg.HTTP.Initial
 	cmd = agentCommand{BootID: boot, GOMAXPROCS: &procs, HTTPConnsDefault: &conns, HTTPConns: map[string]int{}}
 	for host := range peers {
 		cmd.HTTPConns[host] = conns
 	}
+	if withGC {
+		cmd.GCTuner = &agentGCTunerCmd{Enabled: false}
+	}
 	return cmd, procs, conns
 }
 
 func (c *controller) sendInitial(ctx context.Context, in *instance) {
-	cmd, procs, conns := c.initialCommand(in.NF, in.boot, in.conns)
+	cmd, procs, conns := c.initialCommand(in.NF, in.boot, in.conns, in.tuner != nil)
 	c.send(ctx, in, cmd, []decision{{Type: "initial", From: in.procs, To: procs,
 		Reason: fmt.Sprintf("new process: GOMAXPROCS %d, %d connection(s) per target", procs, conns)}}, c.now())
 }
@@ -388,6 +416,7 @@ func (c *controller) sendInitial(ctx context.Context, in *instance) {
 // In observe mode it only logs.
 func (c *controller) send(ctx context.Context, in *instance, cmd agentCommand, changes []decision, decided time.Time) {
 	cmd.DecisionID = c.nextID()
+	in.cmdRound = c.n // [GCT 1218] see queueGC
 	for i := range changes {
 		changes[i].ID, changes[i].Round, changes[i].NF, changes[i].Pod, changes[i].TDecide = cmd.DecisionID, c.n, in.NF, in.Name, stamp(decided)
 	}

@@ -47,6 +47,11 @@ if [ "$MODE" = off ]; then
   exit 0
 fi
 
+# [HPA 1218] The free5gc chart gives every NF an HPA with min = max = 1 (no values switch to turn it
+# off) and helm recreates them on every upgrade: they scale an instance the autoscaler adds straight
+# back to 1 and kill the new pod. Remove them whenever the autoscaler is switched on.
+kc delete hpa --all --ignore-not-found
+
 if [ ! -s image.txt ]; then
   echo "ERROR: no controller image deployed yet. Run ./deploy_autoscaler.sh <image.tar> first."
   exit 1

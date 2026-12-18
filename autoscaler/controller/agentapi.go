@@ -29,6 +29,10 @@ type agentMetrics struct {
 	SchedTotalSec float64              `json:"sched_total_sec"`
 	CPUSec        float64              `json:"cpu_sec"`
 	GCCycles      int64                `json:"gc_cycles"`
+	GOGC          int                  `json:"gogc"`            // [GCT 1218] -1 = off
+	StartGOGC     int                  `json:"start_gogc"`      // [GCT 1218]
+	HeapLiveBytes uint64               `json:"heap_live_bytes"` // [GCT 1218] alive at the end of the last GC
+	GCTuner       *agentGCTuner        `json:"gctuner"`         // [GCT 1218] nil: agent built before, no gctuner
 	NGAPConns     int                  `json:"ngap_conns"`
 	Event         map[string]struct {
 		Started   int64   `json:"started"`
@@ -36,6 +40,23 @@ type agentMetrics struct {
 		LatencyNs int64   `json:"latency_ns"`
 		Buckets   []int64 `json:"buckets"`
 	} `json:"event"`
+}
+
+// agentGCTuner is the gctuner an agent reports (autoscaler/agent/gctuner.go).
+type agentGCTuner struct {
+	Enabled     bool   `json:"enabled"`
+	BudgetBytes uint64 `json:"budget_bytes"`
+	MaxGOGC     int    `json:"max_gogc"`
+	MinGOGC     int    `json:"min_gogc"`
+	Blocked     string `json:"blocked"` // set: the environment rules GC there (GOGC=off, GOMEMLIMIT)
+}
+
+// agentGCTunerCmd switches an agent's gctuner on, with a budget, or off.
+type agentGCTunerCmd struct {
+	Enabled     bool   `json:"enabled"`
+	BudgetBytes uint64 `json:"budget_bytes,omitempty"`
+	MaxGOGC     int    `json:"max_gogc,omitempty"`
+	MinGOGC     int    `json:"min_gogc,omitempty"`
 }
 
 type agentPeer struct {
@@ -51,11 +72,19 @@ type agentCommand struct {
 	HTTPConns        map[string]int `json:"http_conns,omitempty"`
 	HTTPConnsDefault *int           `json:"http_conns_default,omitempty"`
 	Retiring         *bool          `json:"retiring,omitempty"`
+	// [GCT 1218] Only for agents whose metrics carry gctuner: older ones refuse
+	// any field they do not know.
+	GCTuner *agentGCTunerCmd `json:"gctuner,omitempty"`
+	ForceGC bool             `json:"force_gc,omitempty"`
 }
 
 type agentReply struct {
-	Recv string `json:"recv"`
-	Done string `json:"done"`
+	Recv      string        `json:"recv"`
+	Done      string        `json:"done"`
+	GOGC      int           `json:"gogc"`       // [GCT 1218] after the command and the GC
+	StartGOGC int           `json:"start_gogc"` // [GCT 1218]
+	GCTuner   *agentGCTuner `json:"gctuner"`    // [GCT 1218]
+	GCMs      *float64      `json:"gc_ms"`      // [GCT 1218] only when force_gc ran
 }
 
 // refused is an answer other than 200: trying again would not help.
@@ -81,13 +110,19 @@ func (a *agentClient) metrics(ctx context.Context, base string) (*agentMetrics, 
 // command sends c, once more if the first try got no answer. Sending the same
 // end state twice does no harm.
 func (a *agentClient) command(ctx context.Context, base string, c agentCommand) (agentReply, error) {
+	return a.commandWithin(ctx, base, c, time.Second)
+}
+
+// commandWithin is command with another limit per try. [GCT 1218] A forced GC
+// of a large heap can take longer than the one second of a normal command.
+func (a *agentClient) commandWithin(ctx context.Context, base string, c agentCommand, perTry time.Duration) (agentReply, error) {
 	body, err := json.Marshal(c)
 	if err != nil {
 		return agentReply{}, err
 	}
 	var r agentReply
 	for try := 0; ; try++ {
-		tctx, cancel := context.WithTimeout(ctx, time.Second)
+		tctx, cancel := context.WithTimeout(ctx, perTry)
 		req, err := http.NewRequestWithContext(tctx, http.MethodPost, base+"/agent/v1/config", bytes.NewReader(body))
 		if err == nil {
 			err = a.do(req, &r)

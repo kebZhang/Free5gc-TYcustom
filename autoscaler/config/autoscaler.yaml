@@ -63,5 +63,21 @@ instance:                      # plan sections 6.4 and 6.5
     min_events: 100            # fewer registrations than this in hold_s = no load, counts as fast enough
     cooldown_s: 30             # and the last added instance must be older than this
 
+# [GCT 1218] plan modify_plan/AS_gctuner_plan_1218.md. Leaving the whole section out = enabled: false.
+gctuner:
+  enabled: true                # THE SWITCH of gctuner, on its own, for the controller and every NF instance.
+                               # false = no instance runs a tuner (one that runs is switched off and its GOGC goes
+                               # back to what the process started with); the other three knobs are not affected.
+                               # All instances GC the same way: if one cannot run a tuner (GOGC=off or GOMEMLIMIT
+                               # in its environment, or an older NF image), none runs one, and an alert says why.
+  allocate_interval_s: 60      # allocate the budgets again this often; also on the first round after a start, a reset
+                               # or a gctuner reset (~/force_gctuner_gc_1218.sh), and when the set of instances changes
+  mem_ratio: 0.7               # share of the node's memory that may be planned at all
+  reserve_ratio: 0.5           # share of the node's memory kept for MongoDB, PacketRusher and the system
+                               # all NF budgets together = node memory x (mem_ratio - reserve_ratio); each instance gets
+                               # a share in proportion to its live heap (largest at the end of a GC since the last allocation)
+  max_gogc: 500                # upper limit of the GOGC a tuner may set
+  min_gogc: 50                 # lower limit, used when the heap is above its budget
+
 log:
   dir: /local/autoscaler_log   # on the node; autoscaler_decisions.txt and autoscaler_samples.txt

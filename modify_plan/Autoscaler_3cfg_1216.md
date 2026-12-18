@@ -1,7 +1,7 @@
 # 控制面 NF 自动调整三种资源（HTTP 连接数 / GOMAXPROCS / instance 数）—— 需求文档（1216）
 
 > **状态：第 8 版，代码已实现并提交（12-16），两个 `NF1HTTP_alllog_autoscaler_1216` 镜像已编出，还没上集群。总开关 `mode: off` 是之后加的，NF 那部分要重编镜像才有。**想快速看懂怎么实现，读第 3.1 节；怎么用，读第 12 节；测过什么，读第 13 节。
-> 和 12-14 的 `autoscaler_design_zh.md`、`autoscaler_architecture_zh.md` 不一致的地方，以本文为准。主要区别：控制器直接拉 agent，不经过 Prometheus；不做 GC；GOMAXPROCS 查离线表。
+> 和 12-14 的 `autoscaler_design_zh.md`、`autoscaler_architecture_zh.md` 不一致的地方，以本文为准。主要区别：控制器直接拉 agent，不经过 Prometheus；不做 GC（12-18 起 GOGC 见 `AS_gctuner_plan_1218.md`）；GOMAXPROCS 查离线表。
 >
 > 文中的标记：
 > - 没有标记 = 你给的需求；
@@ -34,7 +34,7 @@
 | 3 | 多个 NF 同时超过阈值时，instance 每次只加一个，先加超得最多的。HTTP 连接和 GOMAXPROCS 不受这条限制，各 instance 各自调 | 5.3、6.4 |
 | 4 | 缩容条件用 N−1 | 6.5 |
 | 5 | HTTP 连接只加不减 | 6.1 |
-| 6 | 这一版不做 GOGC | 2.2 |
+| 6 | 这一版不做 GOGC。**【12-18 作废】GOGC 改由 gctuner 管，见 `AS_gctuner_plan_1218.md`** | 2.2 |
 | 7 | 初值：每对 NF 1 条 HTTP 连接；GOMAXPROCS **所有 NF 都是 128**【12-17 改：原来是 AMF 128、UDR 128、其他 32】。**节点的逻辑核少于 128 时，改用节点的逻辑核数**（例如 56） | 6.1、6.3 |
 | 8 | 所有可调的值放进单独的配置文件 | 7 |
 | 9 | controller 收集数据用单独的端口和接口，和现有的 `:6060`（pprof、trace、手动 GC、schedstat）分开 | 4.3 |
@@ -70,7 +70,7 @@
 
 - 分流（按 SUPI 选 instance）。所以每个 service 最多 2 个 instance，并且这一版只能验证"能不能正确扩、正确缩"，不能证明"扩了以后时延下降"。
 - 全局最优算法、NF 之间相互影响的模型、用端到端 SLA 决定调整时机、跨 NF 防振荡。代码里留出位置（第 5.3 节）。
-- GOGC、CPU limit。
+- GOGC、CPU limit。（GOGC 12-18 起由 gctuner 管，见 `AS_gctuner_plan_1218.md`）
 - PDU 会话建立。端到端时延按事件类型分开记，以后加 PDU 只需要加一个事件名和它的 baseline。
 - 多节点。整机 CPU 余量只算 controller 所在的那一台，也就是现在的单节点部署。
 

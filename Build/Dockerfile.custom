@@ -228,6 +228,8 @@ RUN mkdir -p /free5gc/config /free5gc/log
 # [AS 1216] 复位脚本随 NF 镜像走：deploy_newtar.sh 和 Update_*.sh 在节点上从
 # 运行中的 pod 里把它取到 ~/reset_autoscaler.sh
 COPY autoscaler/deploy/reset_autoscaler.sh /free5gc/tools/reset_autoscaler.sh
+# [GCT 1218] gctuner 的实验间重置脚本，同样由 deploy_newtar.sh / Update_*.sh 取到 ~/
+COPY autoscaler/deploy/force_gctuner_gc_1218.sh /free5gc/tools/force_gctuner_gc_1218.sh
 
 # deploy.sh 读这个 label 判断镜像里有没有 upf（没有就让 UPF 用官方镜像）
 LABEL tycustom.nfs="amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf upf"

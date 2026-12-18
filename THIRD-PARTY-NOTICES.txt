@@ -3291,3 +3291,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---------------------------------------------------------------------
+License notice for github.com/bytedance/gopkg (util/gctuner v0.1.4, copied into autoscaler/agent/gctuner)
+---------------------------------------------------------------------
+Copyright 2022 ByteDance Inc.
+
+Licensed under the Apache License, Version 2.0. The full text is in the notice
+for github.com/free5gc/sctp above, and at http://www.apache.org/licenses/LICENSE-2.0
+
+Modified files: autoscaler/agent/gctuner/mem.go and autoscaler/agent/gctuner/tuner.go;
+the changes are described at the top of each file ([GCT 1218]).

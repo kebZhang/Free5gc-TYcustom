@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -270,6 +271,50 @@ func TestScaleIn(t *testing.T) {
 	} {
 		if n != -1 {
 			t.Errorf("%s: removed after %d rounds", name, n)
+		}
+	}
+}
+
+// ---- [GCT 1218] gctuner ------------------------------------------------------
+
+func TestGCBudgetsFollowTheHeaps(t *testing.T) {
+	const gib = 1 << 30
+	cfg := GCTunerConfig{MemRatio: 0.7, ReserveRatio: 0.5}
+	total := cfg.Total(256 * gib)
+	mem := uint64(256 * gib)
+	if want := uint64(float64(mem) * 0.2); total < want-1 || total > want+1 {
+		t.Fatalf("total %d, want %d", total, want)
+	}
+	heaps := []uint64{1 * gib, 128 << 20, 0} // AMF, UDM, a process without a GC yet
+	b := GCBudgets(total, heaps)
+	var sum uint64
+	for _, v := range b {
+		sum += v
+	}
+	if sum > total || total-sum > 3 {
+		t.Errorf("budgets add up to %d, total is %d", sum, total)
+	}
+	// Same budget / heap for everybody, the third counted as 4 MiB.
+	for i, h := range []uint64{1 * gib, 128 << 20, MinHeapBytes} {
+		if r := float64(b[i]) / float64(h); math.Abs(r-float64(b[0])/float64(gib)) > 1e-6 {
+			t.Errorf("instance %d: budget/heap %.4f, instance 0 %.4f", i, r, float64(b[0])/float64(gib))
+		}
+	}
+}
+
+func TestExpectGOGC(t *testing.T) {
+	for _, c := range []struct {
+		budget, heap uint64
+		want         int
+	}{
+		{300 << 20, 100 << 20, 200},
+		{10 << 30, 100 << 20, 500}, // the maximum
+		{120 << 20, 100 << 20, 50}, // 20, below the minimum
+		{100 << 20, 100 << 20, 50}, // the heap is at the budget
+		{12 << 20, 0, 200},         // no GC yet: 4 MiB
+	} {
+		if got := ExpectGOGC(c.budget, c.heap, 50, 500); got != c.want {
+			t.Errorf("budget %d heap %d: %d, want %d", c.budget, c.heap, got, c.want)
 		}
 	}
 }

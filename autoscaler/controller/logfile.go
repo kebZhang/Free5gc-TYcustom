@@ -89,7 +89,7 @@ type decision struct {
 	Round  int64  `json:"round"`
 	NF     string `json:"nf"`
 	Pod    string `json:"pod,omitempty"`
-	Type   string `json:"type"` // http_conn gomaxprocs scale_out scale_in initial reset pod_ready alert
+	Type   string `json:"type"` // http_conn gomaxprocs scale_out scale_in initial reset pod_ready alert; [GCT 1218] gctuner gctuner_off gctuner_reset
 	Target string `json:"target,omitempty"`
 	From   int    `json:"from,omitempty"`
 	To     int    `json:"to,omitempty"`

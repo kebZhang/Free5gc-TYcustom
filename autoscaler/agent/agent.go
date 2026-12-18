@@ -5,7 +5,8 @@
 //   - on the request path it only adds to a few atomic counters;
 //   - GET  :7070/agent/v1/metrics returns those counters;
 //   - POST :7070/agent/v1/config changes GOMAXPROCS or the number of HTTP/2
-//     connections towards one target NF.
+//     connections towards one target NF, switches the gctuner on (with a heap
+//     budget) or off, or runs one forced GC (gctuner.go, [GCT 1218]).
 //
 // Every value returned is counted since the process started and never reset. The
 // controller subtracts two readings, so a lost or late reading loses nothing.
@@ -156,6 +157,10 @@ type metricsReply struct {
 	SchedTotalSec float64                `json:"sched_total_sec"`
 	CPUSec        float64                `json:"cpu_sec"`
 	GCCycles      uint64                 `json:"gc_cycles"`
+	GOGC          int                    `json:"gogc"`                 // now; -1 = off [GCT 1218]
+	StartGOGC     int                    `json:"start_gogc"`           // what the process started with [GCT 1218]
+	HeapLiveBytes uint64                 `json:"heap_live_bytes"`      // alive at the end of the last GC [GCT 1218]
+	GCTuner       *gcTunerState          `json:"gctuner"`              // [GCT 1218]; missing in agents built before
 	NGAPConns     *int32                 `json:"ngap_conns,omitempty"` // AMF only
 	Event         map[string]eventTotals `json:"event"`
 	// Series is reserved for metrics the agent would have to sample faster than
@@ -174,7 +179,9 @@ func handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		Event:      eventSnapshot(),
 		Series:     map[string][]float64{},
 	}
-	m.SchedTotalSec, m.GCCycles = readRuntime()
+	rt := readRuntime()
+	m.SchedTotalSec, m.GCCycles = rt.schedTotalSec, rt.gcCycles
+	m.GOGC, m.StartGOGC, m.HeapLiveBytes = rt.gogc, gcStart.gogc, rt.heapLive
 	m.CPUSec = cpuSeconds()
 	m.GOMAXPROCS = runtime.GOMAXPROCS(0)
 	if opts.InboundRequests != nil {
@@ -185,7 +192,7 @@ func handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		m.NGAPConns = &n
 	}
 	configMu.Lock()
-	m.LastDecision = last
+	m.LastDecision, m.GCTuner = last, gcTunerNow()
 	configMu.Unlock()
 	done := time.Now()
 	m.UptimeNs = int64(done.Sub(startTime)) // monotonic, taken next to the counters
@@ -200,14 +207,21 @@ type configRequest struct {
 	HTTPConns        map[string]int `json:"http_conns"`
 	HTTPConnsDefault *int           `json:"http_conns_default"`
 	Retiring         *bool          `json:"retiring"`
+	GCTuner          *gcTuner       `json:"gctuner"`  // [GCT 1218]
+	ForceGC          bool           `json:"force_gc"` // [GCT 1218] one full GC after the rest is done
 }
 
 type configReply struct {
-	DecisionID int64          `json:"decision_id"`
-	GOMAXPROCS int            `json:"gomaxprocs"`
-	HTTPConns  map[string]int `json:"http_conns"`
-	Recv       string         `json:"recv"`
-	Done       string         `json:"done"`
+	DecisionID    int64          `json:"decision_id"`
+	GOMAXPROCS    int            `json:"gomaxprocs"`
+	HTTPConns     map[string]int `json:"http_conns"`
+	Recv          string         `json:"recv"`
+	Done          string         `json:"done"`
+	GOGC          int            `json:"gogc"`            // [GCT 1218] after the command (and the GC)
+	StartGOGC     int            `json:"start_gogc"`      // [GCT 1218]
+	GCTuner       *gcTunerState  `json:"gctuner"`         // [GCT 1218]
+	HeapLiveBytes uint64         `json:"heap_live_bytes"` // [GCT 1218]
+	GCMs          *float64       `json:"gc_ms,omitempty"` // [GCT 1218] how long force_gc took; only there when it ran
 }
 
 // handleConfig executes one command. Every value is the wanted end state, never
@@ -224,36 +238,54 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	configMu.Lock()
-	defer configMu.Unlock()
-
-	if c.BootID != bootID {
-		writeError(w, http.StatusConflict, "boot_id is %s: the process restarted", bootID)
+	reply, code, err := configure(c, recv)
+	configMu.Unlock()
+	if err != nil {
+		writeError(w, code, "%v", err)
 		return
+	}
+	// [GCT 1218] Outside configMu: a full GC can take a while, and readings
+	// (handleMetrics takes configMu too) must not wait for it. Sent twice, it
+	// only collects twice.
+	if c.ForceGC {
+		ms := forceGC()
+		reply.GCMs = &ms
+	}
+	rt := readRuntime()
+	reply.GOGC, reply.HeapLiveBytes = rt.gogc, rt.heapLive
+	writeJSON(w, http.StatusOK, reply)
+}
+
+// configure checks the whole command, then carries it out. The caller holds
+// configMu.
+func configure(c configRequest, recv time.Time) (configReply, int, error) {
+	if c.BootID != bootID {
+		return configReply{}, http.StatusConflict, fmt.Errorf("boot_id is %s: the process restarted", bootID)
 	}
 	if c.DecisionID <= 0 || c.DecisionID < last.ID {
-		writeError(w, http.StatusConflict, "decision %d is older than %d", c.DecisionID, last.ID)
-		return
+		return configReply{}, http.StatusConflict, fmt.Errorf("decision %d is older than %d", c.DecisionID, last.ID)
 	}
 	if c.GOMAXPROCS != nil && (*c.GOMAXPROCS < 1 || *c.GOMAXPROCS > runtime.NumCPU()) {
-		writeError(w, http.StatusBadRequest, "gomaxprocs %d is outside 1..%d", *c.GOMAXPROCS, runtime.NumCPU())
-		return
+		return configReply{}, http.StatusBadRequest, fmt.Errorf("gomaxprocs %d is outside 1..%d", *c.GOMAXPROCS, runtime.NumCPU())
 	}
 	if c.HTTPConnsDefault != nil && !validConns(*c.HTTPConnsDefault) {
-		writeError(w, http.StatusBadRequest, "http_conns_default %d is outside 1..%d", *c.HTTPConnsDefault, MaxConns)
-		return
+		return configReply{}, http.StatusBadRequest, fmt.Errorf("http_conns_default %d is outside 1..%d", *c.HTTPConnsDefault, MaxConns)
 	}
 	targets := make(map[string]*Peer, len(c.HTTPConns))
 	for host, n := range c.HTTPConns {
 		if !validConns(n) {
-			writeError(w, http.StatusBadRequest, "http_conns %s=%d is outside 1..%d", host, n, MaxConns)
-			return
+			return configReply{}, http.StatusBadRequest, fmt.Errorf("http_conns %s=%d is outside 1..%d", host, n, MaxConns)
 		}
 		p, ok := peers.Load(host)
 		if !ok {
-			writeError(w, http.StatusNotFound, "no request was ever sent to %s", host)
-			return
+			return configReply{}, http.StatusNotFound, fmt.Errorf("no request was ever sent to %s", host)
 		}
 		targets[host] = p.(*Peer)
+	}
+	if c.GCTuner != nil {
+		if code, err := checkGCTuner(*c.GCTuner); err != nil {
+			return configReply{}, code, err
+		}
 	}
 
 	reply := configReply{DecisionID: c.DecisionID, HTTPConns: map[string]int{}}
@@ -271,10 +303,14 @@ func handleConfig(w http.ResponseWriter, r *http.Request) {
 	if c.Retiring != nil {
 		retiring.Store(*c.Retiring)
 	}
+	if c.GCTuner != nil {
+		applyGCTuner(*c.GCTuner)
+	}
 	reply.GOMAXPROCS = runtime.GOMAXPROCS(0)
+	reply.StartGOGC, reply.GCTuner = gcStart.gogc, gcTunerNow()
 	reply.Recv, reply.Done = stamp(recv), stamp(time.Now())
 	last = lastDecision{ID: c.DecisionID, Recv: reply.Recv, Done: reply.Done}
-	writeJSON(w, http.StatusOK, reply)
+	return reply, http.StatusOK, nil
 }
 
 func validConns(n int) bool { return n >= 1 && n <= MaxConns }

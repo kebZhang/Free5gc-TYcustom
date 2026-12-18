@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +34,7 @@ type config struct {
 	HTTP     policy.HTTPConfig     `yaml:"http_conn"`
 	Proc     policy.ProcConfig     `yaml:"gomaxprocs"`
 	Instance policy.InstanceConfig `yaml:"instance"`
+	GCTuner  policy.GCTunerConfig  `yaml:"gctuner"` // [GCT 1218] no section = enabled: false
 	Log      struct {
 		Dir string `yaml:"dir"`
 	} `yaml:"log"`
@@ -137,6 +139,15 @@ func (c *config) check(table *policy.Table) error {
 	need(i.ScaleIn.SchedWaitFactor > 0, "instance.scale_in.sched_wait_factor must be above 0")
 	need(i.ScaleIn.HoldS*1000 >= float64(s.IntervalMs), "instance.scale_in.hold_s must be at least one window")
 	need(i.ScaleIn.CooldownS >= 0, "instance.scale_in.cooldown_s must not be negative")
+
+	// [GCT 1218] Looked at only when switched on: a file without the section (an
+	// older one) must still work, and then nothing in it is used.
+	if g := c.GCTuner; g.Enabled {
+		need(g.AllocateIntervalS >= 1, "gctuner.allocate_interval_s must be at least 1")
+		need(g.MemRatio > 0 && g.MemRatio <= 1, "gctuner.mem_ratio must be in (0,1]")
+		need(g.ReserveRatio >= 0 && g.ReserveRatio < g.MemRatio, "gctuner.reserve_ratio must be at least 0 and below mem_ratio")
+		need(g.MinGOGC >= 1 && g.MinGOGC <= g.MaxGOGC && g.MaxGOGC <= math.MaxInt32, "gctuner: need 1 <= min_gogc <= max_gogc")
+	}
 	need(c.Log.Dir != "", "log.dir is empty")
 	return errors.Join(errs...)
 }

@@ -41,6 +41,58 @@ type fakeNF struct {
 	delay    time.Duration // before answering metrics
 	retiring bool
 	commands int
+
+	// [GCT 1218] gctuner; only for an agent made with withGC
+	gcOffs   int // commands that switched the tuner off
+	forcedGC int
+}
+
+// withGC makes f an agent with a gctuner (built from 12-18 on) that has
+// already been configured once, as after a restart of the controller.
+func (f *fakeNF) withGC(heapMB uint64, blocked string) *fakeNF {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.m.GCTuner = &agentGCTuner{Blocked: blocked}
+	f.m.GOGC, f.m.StartGOGC, f.m.HeapLiveBytes = 100, 100, heapMB<<20
+	if blocked == "GOGC=off" {
+		f.m.GOGC, f.m.StartGOGC = -1, -1
+	}
+	f.m.LastDecision.ID = 1
+	return f
+}
+
+func (f *fakeNF) tunerNow() agentGCTuner {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.m.GCTuner == nil {
+		return agentGCTuner{}
+	}
+	return *f.m.GCTuner
+}
+
+// gcCommand does what the agent's gctuner does; false = refused.
+func (f *fakeNF) gcCommand(w http.ResponseWriter, c agentCommand) bool {
+	if c.GCTuner == nil {
+		return true
+	}
+	t := f.m.GCTuner
+	switch {
+	case t == nil: // an agent from before 12-18 does not know the field
+		http.Error(w, "unknown field gctuner", http.StatusBadRequest)
+		return false
+	case c.GCTuner.Enabled && t.Blocked != "":
+		http.Error(w, "blocked", http.StatusConflict)
+		return false
+	case c.GCTuner.Enabled:
+		g := c.GCTuner
+		f.m.GCTuner = &agentGCTuner{Enabled: true, BudgetBytes: g.BudgetBytes, MaxGOGC: g.MaxGOGC, MinGOGC: g.MinGOGC}
+		f.m.GOGC = policy.ExpectGOGC(g.BudgetBytes, f.m.HeapLiveBytes, g.MinGOGC, g.MaxGOGC)
+	default:
+		f.gcOffs++
+		f.m.GCTuner = &agentGCTuner{Blocked: t.Blocked}
+		f.m.GOGC = f.m.StartGOGC
+	}
+	return true
 }
 
 func newFakeNF(t *testing.T, nf string, procs int) *fakeNF {
@@ -74,6 +126,9 @@ func newFakeNF(t *testing.T, nf string, procs int) *fakeNF {
 			http.Error(w, fmt.Sprintf("refused: %v %+v", err, c), http.StatusConflict)
 			return
 		}
+		if !f.gcCommand(w, c) {
+			return
+		}
 		f.commands++
 		f.m.LastDecision.ID = c.DecisionID
 		if c.GOMAXPROCS != nil {
@@ -88,7 +143,17 @@ func newFakeNF(t *testing.T, nf string, procs int) *fakeNF {
 			f.retiring = *c.Retiring
 		}
 		now := stamp(time.Now())
-		json.NewEncoder(w).Encode(agentReply{Recv: now, Done: now})
+		reply := agentReply{Recv: now, Done: now, GOGC: f.m.GOGC, StartGOGC: f.m.StartGOGC}
+		if f.m.GCTuner != nil {
+			t := *f.m.GCTuner
+			reply.GCTuner = &t
+		}
+		if c.ForceGC {
+			f.forcedGC++
+			ms := 0.0 // a GC too short for the clock still counts
+			reply.GCMs = &ms
+		}
+		json.NewEncoder(w).Encode(reply)
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -149,6 +214,9 @@ func newWorld(t *testing.T, mutate func(*config)) *world {
 		t.Fatal(err)
 	}
 	cfg.Mode = "act"
+	// [GCT 1218] The tests from before gctuner count commands and log lines: they
+	// run without it. The gctuner tests switch it on.
+	cfg.GCTuner.Enabled = false
 	if mutate != nil {
 		mutate(cfg)
 	}
@@ -175,6 +243,7 @@ func (w *world) startController() {
 	w.c.cpu.path = filepath.Join(w.dir, "stat")
 	w.cpu(60)
 	w.c.cpu.free()
+	w.c.gc.memTotal = 256 << 30 // [GCT 1218] main reads /proc/meminfo
 }
 
 // cpu lets the machine run for 100 ticks of which idle are idle.
@@ -842,6 +911,8 @@ func TestConfigErrors(t *testing.T) {
 		{"timeout_ms: 80", "timeout_ms: 100", "timeout_ms"},
 		{"mode: act", "mode: on", "mode"},
 		{"{default: 6}", "{UDM: 6}", "no default"},
+		{"reserve_ratio: 0.5", "reserve_ratio: 0.7", "reserve_ratio"}, // [GCT 1218]
+		{"min_gogc: 50", "min_gogc: 600", "min_gogc"},
 		{"", "", ""},
 	} {
 		if !strings.Contains(string(raw), c.old) {
@@ -855,5 +926,311 @@ func TestConfigErrors(t *testing.T) {
 		if (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%q -> %q: %v", c.old, c.new, err)
 		}
+	}
+}
+
+// ---- [GCT 1218] gctuner --------------------------------------------------------
+
+func gcWorld(t *testing.T, mutate func(*config)) *world {
+	return newWorld(t, func(c *config) {
+		c.GCTuner.Enabled = true
+		if mutate != nil {
+			mutate(c)
+		}
+	})
+}
+
+// gcLines returns the decision lines of one gctuner type.
+func (w *world) gcLines(kind string) []decision {
+	var out []decision
+	for _, d := range w.log() {
+		if d.Type == kind {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// The first round after a start already allocates, in proportion to the heaps,
+// so every instance ends up with the same GOGC.
+func TestGCTunerFirstRoundAllocates(t *testing.T) {
+	w := gcWorld(t, nil)
+	heaps := map[*fakeNF]uint64{w.add("AMF", 128).withGC(1024, ""): 1024, w.add("UDM", 128).withGC(128, ""): 128, w.add("UDR", 128).withGC(64, ""): 64}
+	w.rounds(1)
+	total := w.cfg.GCTuner.Total(w.c.gc.memTotal)
+	if want := uint64(float64(w.c.gc.memTotal) * 0.2); total < want-1 || total > want+1 {
+		t.Fatalf("total %d, want %d", total, want)
+	}
+	for f, heap := range heaps {
+		tn := f.tunerNow()
+		want := float64(total) * float64(heap) / (1024 + 128 + 64)
+		if !tn.Enabled || tn.MaxGOGC != 500 || tn.MinGOGC != 50 || math.Abs(float64(tn.BudgetBytes)-want) > 2 {
+			t.Errorf("%s: %+v, want a budget of %.0f", f.m.NF, tn, want)
+		}
+		if f.m.GOGC != 500 {
+			t.Errorf("%s: GOGC %d, want 500", f.m.NF, f.m.GOGC)
+		}
+	}
+	ds := w.gcLines("gctuner")
+	if len(ds) != 3 {
+		t.Fatalf("%d gctuner lines: %s", len(ds), w.summary())
+	}
+	for _, d := range ds {
+		if !strings.HasPrefix(d.Reason, "start:") || !strings.Contains(d.Reason, "expect_gogc=500") || d.Round != 1 || d.Result != "ok" {
+			t.Errorf("%+v", d)
+		}
+	}
+	w.rounds(10)
+	if n := len(w.gcLines("gctuner")); n != 3 {
+		t.Errorf("%d gctuner lines after 10 more rounds, want still 3", n)
+	}
+	for _, l := range w.samples() {
+		if l.Type == "instance" && l.Round == 11 && (l.GOGC != 500 || l.HeapMB == 0 || l.BudgetMB == 0) {
+			t.Errorf("samples: %+v", l)
+		}
+	}
+}
+
+// A brand-new process gets its initial command first and its budget one round
+// later, so the budget cannot overtake the initial command.
+func TestGCTunerNewProcessWaitsForInitial(t *testing.T) {
+	w := gcWorld(t, nil)
+	udm := w.add("UDM", 7).withGC(100, "")
+	udm.m.LastDecision.ID = 0
+	w.rounds(1)
+	if procs, _, n := udm.get(); procs != 128 || n != 1 || udm.tunerNow().Enabled {
+		t.Fatalf("round 1: GOMAXPROCS %d, %d commands, tuner %+v", procs, n, udm.tunerNow())
+	}
+	w.rounds(1)
+	if _, _, n := udm.get(); n != 2 || !udm.tunerNow().Enabled {
+		t.Errorf("round 2: %d commands, tuner %+v", n, udm.tunerNow())
+	}
+}
+
+func TestGCTunerAllocatesAgain(t *testing.T) {
+	w := gcWorld(t, func(c *config) { c.GCTuner.AllocateIntervalS = 1 })
+	amf, udm := w.add("AMF", 128).withGC(100, ""), w.add("UDM", 128).withGC(100, "")
+	w.rounds(1)
+	b0 := amf.tunerNow().BudgetBytes
+	if b0 == 0 || udm.tunerNow().BudgetBytes != b0 {
+		t.Fatalf("equal heaps, unequal budgets: %d %d", b0, udm.tunerNow().BudgetBytes)
+	}
+	// The AMF's heap grows for a moment: the largest reading counts.
+	amf.mu.Lock()
+	amf.m.HeapLiveBytes = 300 << 20
+	amf.mu.Unlock()
+	w.rounds(3)
+	amf.mu.Lock()
+	amf.m.HeapLiveBytes = 200 << 20
+	amf.mu.Unlock()
+	w.rounds(6)
+	if amf.tunerNow().BudgetBytes != b0 {
+		t.Fatal("allocated again before allocate_interval_s")
+	}
+	w.rounds(1) // 1 s after the first allocation
+	if got := float64(amf.tunerNow().BudgetBytes) / float64(udm.tunerNow().BudgetBytes); math.Abs(got-3) > 1e-6 {
+		t.Errorf("AMF/UDM budget %.3f, want 3 (largest heap 300 MB vs 100 MB)", got)
+	}
+	// Another instance, and a restarted process: allocated again at once.
+	udr := w.add("UDR", 128).withGC(100, "")
+	w.rounds(1)
+	if !udr.tunerNow().Enabled {
+		t.Error("the new instance got no budget")
+	}
+	udm.mu.Lock()
+	udm.m.BootID, udm.m.LastDecision.ID, udm.m.GCTuner, udm.m.UptimeNs = "boot-2", 0, &agentGCTuner{}, 0
+	udm.mu.Unlock()
+	w.rounds(2) // initial command, then the budget
+	if !udm.tunerNow().Enabled {
+		t.Error("the restarted process got no budget")
+	}
+	seen := map[string]int{}
+	for _, d := range w.gcLines("gctuner") {
+		seen[strings.SplitN(d.Reason, ":", 2)[0]]++
+	}
+	if seen["start"] != 2 || seen["interval"] != 2 || seen["instances"] != 6 {
+		t.Errorf("triggers: %v", seen)
+	}
+}
+
+// All instances GC the same way: one that cannot run a tuner stops all of them.
+func TestGCTunerAllOrNothing(t *testing.T) {
+	w := gcWorld(t, nil)
+	amf, udm := w.add("AMF", 128).withGC(100, ""), w.add("UDM", 128).withGC(100, "")
+	w.rounds(1)
+	if !amf.tunerNow().Enabled || !udm.tunerNow().Enabled {
+		t.Fatal("not allocated")
+	}
+	w.add("UDR", 128).withGC(100, "GOGC=off")
+	w.rounds(3)
+	for _, f := range []*fakeNF{amf, udm} {
+		if tn := f.tunerNow(); tn.Enabled || f.m.GOGC != 100 || f.gcOffs != 1 {
+			t.Errorf("%s still runs a tuner next to a GOGC=off instance: %+v, GOGC %d, %d offs", f.m.NF, tn, f.m.GOGC, f.gcOffs)
+		}
+	}
+	alerts := w.gcLines("alert")
+	if len(alerts) != 1 || !strings.Contains(alerts[0].Reason, "GOGC=off") {
+		t.Errorf("alerts: %+v", alerts)
+	}
+	if n := len(w.gcLines("gctuner_off")); n != 2 {
+		t.Errorf("%d gctuner_off lines, want 2", n)
+	}
+
+	// An agent without gctuner is just as much a reason.
+	w2 := gcWorld(t, nil)
+	a := w2.add("AMF", 128).withGC(100, "")
+	w2.add("UDM", 128) // older image
+	w2.rounds(3)
+	if a.tunerNow().Enabled {
+		t.Error("tuner on next to an agent without gctuner")
+	}
+	if al := w2.gcLines("alert"); len(al) != 1 || !strings.Contains(al[0].Reason, "no gctuner") {
+		t.Errorf("alerts: %+v", al)
+	}
+}
+
+func TestGCTunerSwitchedOff(t *testing.T) {
+	w := newWorld(t, nil) // gctuner.enabled: false
+	amf := w.add("AMF", 128).withGC(100, "")
+	amf.m.GCTuner, amf.m.GOGC = &agentGCTuner{Enabled: true, BudgetBytes: 1 << 30, MaxGOGC: 500, MinGOGC: 50}, 500
+	w.rounds(5)
+	if tn := amf.tunerNow(); tn.Enabled || amf.m.GOGC != 100 || amf.gcOffs != 1 {
+		t.Errorf("a running tuner was not switched off: %+v, GOGC %d, %d offs", tn, amf.m.GOGC, amf.gcOffs)
+	}
+	if ds := w.gcLines("gctuner_off"); len(ds) != 1 || ds[0].From != 1024 || len(w.gcLines("alert")) != 0 {
+		t.Errorf("log: %s", w.summary())
+	}
+}
+
+func TestGCTunerObserveOnlyLogs(t *testing.T) {
+	w := gcWorld(t, func(c *config) { c.Mode = "observe" })
+	amf := w.add("AMF", 128).withGC(100, "")
+	w.rounds(5)
+	ds := w.gcLines("gctuner")
+	if amf.tunerNow().Enabled || len(ds) != 1 || ds[0].Result != "observe" {
+		t.Errorf("tuner %+v, log %s", amf.tunerNow(), w.summary())
+	}
+}
+
+// A budget for an instance that already got a command in this round waits for
+// the next round.
+func TestGCTunerWaitsForAFreeRound(t *testing.T) {
+	w := gcWorld(t, nil)
+	udm := w.add("UDM", 128).withGC(100, "")
+	w.rounds(1)
+	var in *instance
+	for _, i := range w.c.instances {
+		in = i
+	}
+	in.cmdRound = w.c.n
+	w.c.queueGC(context.Background(), in, agentGCTunerCmd{Enabled: true, BudgetBytes: 7 << 20, MaxGOGC: 500, MinGOGC: 50}, decision{Type: "gctuner", To: 7})
+	time.Sleep(6 * time.Millisecond)
+	if len(w.c.gc.pending) != 1 || udm.tunerNow().BudgetBytes == 7<<20 {
+		t.Fatal("sent in a round that already had a command")
+	}
+	w.rounds(1)
+	if len(w.c.gc.pending) != 0 || udm.tunerNow().BudgetBytes != 7<<20 {
+		t.Errorf("not sent in the next round: pending %d, tuner %+v", len(w.c.gc.pending), udm.tunerNow())
+	}
+}
+
+// force_gctuner_gc_1218.sh: every tuner off, GOGC back, one GC each, then the
+// controller starts over as after a start.
+func TestGCTunerReset(t *testing.T) {
+	w := gcWorld(t, nil)
+	amf, udm := w.add("AMF", 128).withGC(100, ""), w.add("UDM", 128).withGC(50, "")
+	w.rounds(1)
+	reply := make(chan gcResetReport, 1)
+	w.c.beginGCReset(context.Background(), reply)
+	other := make(chan resetReport, 1)
+	w.c.beginReset(context.Background(), other)
+	if rep := <-other; rep.Error == "" {
+		t.Error("a full reset was started during a gctuner reset")
+	}
+	for range 100 {
+		w.rounds(1)
+		select {
+		case rep := <-reply:
+			if !rep.OK || len(rep.Instances) != 2 || rep.Instances[0].NF != "AMF" {
+				t.Fatalf("%+v", rep)
+			}
+			for _, r := range rep.Instances {
+				if r.TunerEnabled || r.GOGC != 100 || r.StartGOGC != 100 || !r.OK {
+					t.Errorf("%+v", r)
+				}
+			}
+			for _, f := range []*fakeNF{amf, udm} {
+				if f.forcedGC != 1 || f.gcOffs != 1 {
+					t.Errorf("%s: %d forced GCs, %d offs", f.m.NF, f.forcedGC, f.gcOffs)
+				}
+			}
+			if ds := w.gcLines("gctuner_reset"); len(ds) != 1 || ds[0].Result != "ok" {
+				t.Errorf("log: %s", w.summary())
+			}
+			// The same round already allocated again, as after a start.
+			if !amf.tunerNow().Enabled || !udm.tunerNow().Enabled {
+				t.Error("not allocated again after the reset")
+			}
+			if n := len(w.gcLines("gctuner")); n != 4 {
+				t.Errorf("%d gctuner lines, want 2 before and 2 after the reset", n)
+			}
+			return
+		default:
+		}
+	}
+	t.Fatal("the gctuner reset never finished")
+}
+
+// reset_autoscaler.sh switches every tuner off too, and checks it.
+func TestResetSwitchesGCTunerOff(t *testing.T) {
+	w := gcWorld(t, nil)
+	amf := w.add("AMF", 128).withGC(100, "")
+	w.rounds(1)
+	reply := make(chan resetReport, 1)
+	w.c.beginReset(context.Background(), reply)
+	for range 100 {
+		w.rounds(1)
+		select {
+		case rep := <-reply:
+			if !rep.OK || amf.gcOffs != 1 {
+				t.Fatalf("%+v, %d offs", rep, amf.gcOffs)
+			}
+			w.rounds(1)
+			if !amf.tunerNow().Enabled {
+				t.Error("not allocated again after the reset")
+			}
+			return
+		default:
+		}
+	}
+	t.Fatal("the reset never finished")
+}
+
+func TestReadMemTotal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meminfo")
+	os.WriteFile(path, []byte("MemFree:  100 kB\nMemTotal:       263930384 kB\n"), 0o644)
+	if n, err := readMemTotal(path); err != nil || n != 263930384<<10 {
+		t.Errorf("%d %v", n, err)
+	}
+	os.WriteFile(path, []byte("MemFree:  100 kB\n"), 0o644)
+	if _, err := readMemTotal(path); err == nil {
+		t.Error("no MemTotal line, but no error")
+	}
+}
+
+// A config file from before 12-18, without the gctuner section, still works.
+func TestConfigWithoutGCTuner(t *testing.T) {
+	raw, _ := os.ReadFile("../config/autoscaler.yaml")
+	table, _ := os.ReadFile("../config/gomaxprocs_table.json")
+	s := string(raw)
+	i, j := strings.Index(s, "# [GCT 1218]"), strings.Index(s, "\nlog:")
+	if i < 0 || j < i {
+		t.Fatal("cannot find the gctuner section")
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "a.yaml"), []byte(s[:i]+s[j+1:]), 0o644)
+	os.WriteFile(filepath.Join(dir, "gomaxprocs_table.json"), table, 0o644)
+	if c, _, err := loadConfig(filepath.Join(dir, "a.yaml")); err != nil || c.GCTuner.Enabled {
+		t.Errorf("%v, enabled=%v", err, c != nil && c.GCTuner.Enabled)
 	}
 }

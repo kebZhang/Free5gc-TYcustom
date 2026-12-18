@@ -11,8 +11,10 @@ import (
 )
 
 // Reset brings the core back to the start of an experiment (section 5.7): one
-// instance per NF, http_conn.initial connections, gomaxprocs.initial. It works in
-// observe mode too, because somebody asked for it.
+// instance per NF, http_conn.initial connections, gomaxprocs.initial, and
+// [GCT 1218] no gctuner (GOGC at its start value; without a forced GC, that is
+// force_gctuner_gc_1218.sh). It works in observe mode too, because somebody
+// asked for it.
 
 type resetReport struct {
 	OK    bool       `json:"ok"`
@@ -30,8 +32,8 @@ type resetRow struct {
 
 // beginReset stops all decisions and starts the work in the background.
 func (c *controller) beginReset(ctx context.Context, reply chan resetReport) {
-	if c.resetting || c.op != nil {
-		reply <- resetReport{Error: "an instance is being added or removed, or another reset is running; try again in a moment"}
+	if c.resetting || c.op != nil || c.gc.resetting {
+		reply <- resetReport{Error: "an instance is being added or removed, or another reset (or gctuner reset) is running; try again in a moment"}
 		return
 	}
 	c.resetting, c.resetReply = true, reply
@@ -50,6 +52,7 @@ func (c *controller) endReset(rep resetReport) {
 		c.services[nf] = &service{}
 	}
 	c.events, c.cpuFree, c.lastAlert = nil, nil, time.Time{}
+	c.gc.forget() // [GCT 1218] the next round allocates as after a start
 	c.waitForNewWindows(1)
 	c.resetting = false
 	d := decision{ID: c.nextID(), Round: c.n, NF: "ALL", Type: "reset", TDecide: stamp(c.now()), Result: "ok"}
@@ -154,7 +157,7 @@ func (c *controller) resetInstance(ctx context.Context, p pod) (resetRow, error)
 	for host := range m.HTTP {
 		peers[host] = 0
 	}
-	cmd, procs, conns := c.initialCommand(p.NF, m.BootID, peers)
+	cmd, procs, conns := c.initialCommand(p.NF, m.BootID, peers, m.GCTuner != nil)
 	cmd.DecisionID = c.nextID()
 	if _, err := c.agents.command(ctx, url, cmd); err != nil {
 		return row, err
@@ -163,6 +166,8 @@ func (c *controller) resetInstance(ctx context.Context, p pod) (resetRow, error)
 		return row, err
 	}
 	row.GOMAXPROCS, row.OK = m.GOMAXPROCS, m.GOMAXPROCS == procs
+	// [GCT 1218] no tuner, and GOGC what the process started with
+	row.OK = row.OK && (m.GCTuner == nil || !m.GCTuner.Enabled && m.GOGC == m.StartGOGC)
 	for host, peer := range m.HTTP {
 		row.Conns[host] = peer.Conns
 		row.OK = row.OK && peer.Conns == conns

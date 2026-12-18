@@ -21,6 +21,7 @@ func reset() {
 	events.Clear()
 	ngapConns.Store(nil)
 	retiring.Store(false)
+	applyGCTuner(gcTuner{}) // [GCT 1218] no tuner, GOGC back at the start value
 }
 
 func get(t *testing.T) metricsReply {
@@ -209,6 +210,130 @@ func TestRetiring(t *testing.T) {
 	reset()
 	if code, _ := post(map[string]any{"decision_id": 1, "boot_id": bootID, "retiring": true}); code != 200 || !Retiring() {
 		t.Error("retiring not set")
+	}
+}
+
+// ---- [GCT 1218] gctuner ------------------------------------------------------
+// These tests change GOGC of the test process itself, so none of them runs in
+// parallel, and reset() puts the start value back.
+
+// waitGOGC runs GCs until the tuner, which runs after a GC in the finalizer
+// goroutine, has set want.
+func waitGOGC(want int) bool {
+	for range 200 {
+		runtime.GC()
+		time.Sleep(2 * time.Millisecond)
+		if readRuntime().gogc == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestGCTuner(t *testing.T) {
+	reset()
+	defer reset()
+	if gcStart.blocked != "" {
+		t.Skipf("the test process runs with %s", gcStart.blocked)
+	}
+	start := readRuntime().gogc
+	if start != gcStart.gogc || get(t).StartGOGC != start {
+		t.Fatalf("start value: %d, gcStart %+v", start, gcStart)
+	}
+	if m := get(t); m.GCTuner == nil || m.GCTuner.Enabled {
+		t.Fatalf("a fresh process must report a tuner that is off: %+v", m.GCTuner)
+	}
+
+	// 1 GiB is far above the heap of this test: the tuner goes to the maximum.
+	code, r := post(map[string]any{"decision_id": 1, "boot_id": bootID,
+		"gctuner": map[string]any{"enabled": true, "budget_bytes": 1 << 30, "max_gogc": 300, "min_gogc": 50}})
+	if code != 200 || r.GCTuner == nil || !r.GCTuner.Enabled || r.GCTuner.BudgetBytes != 1<<30 || r.StartGOGC != start {
+		t.Fatalf("on: %d %+v", code, r)
+	}
+	if !waitGOGC(300) {
+		t.Fatalf("GOGC %d, want the maximum 300", readRuntime().gogc)
+	}
+	if m := get(t); m.GOGC != 300 || !m.GCTuner.Enabled || m.GCTuner.MaxGOGC != 300 || m.HeapLiveBytes == 0 {
+		t.Errorf("metrics: gogc %d heap %d tuner %+v", m.GOGC, m.HeapLiveBytes, m.GCTuner)
+	}
+
+	// A new budget below the heap: the minimum. The tuner keeps running.
+	if code, _ := post(map[string]any{"decision_id": 2, "boot_id": bootID,
+		"gctuner": map[string]any{"enabled": true, "budget_bytes": 1, "max_gogc": 300, "min_gogc": 70}}); code != 200 {
+		t.Fatalf("new budget: %d", code)
+	}
+	if !waitGOGC(70) {
+		t.Fatalf("GOGC %d, want the minimum 70", readRuntime().gogc)
+	}
+
+	// Off: the start value at once, and later GCs leave it there.
+	code, r = post(map[string]any{"decision_id": 3, "boot_id": bootID, "gctuner": map[string]any{"enabled": false}})
+	if code != 200 || r.GCTuner.Enabled || r.GOGC != start {
+		t.Fatalf("off: %d %+v", code, r)
+	}
+	for range 5 {
+		runtime.GC()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if g := readRuntime().gogc; g != start {
+		t.Errorf("GOGC %d after the tuner was stopped, want %d", g, start)
+	}
+	// Off again while nothing runs: nothing to do.
+	if code, _ := post(map[string]any{"decision_id": 4, "boot_id": bootID, "gctuner": map[string]any{"enabled": false}}); code != 200 {
+		t.Errorf("off twice: %d", code)
+	}
+}
+
+func TestGCTunerRejects(t *testing.T) {
+	reset()
+	defer reset()
+	procs := runtime.GOMAXPROCS(0)
+	defer runtime.GOMAXPROCS(procs)
+	saved := gcStart
+	defer func() { gcStart = saved }()
+	on := map[string]any{"enabled": true, "budget_bytes": 1 << 30, "max_gogc": 500, "min_gogc": 50}
+
+	gcStart.blocked = "GOGC=off"
+	if code, _ := post(map[string]any{"decision_id": 10, "boot_id": bootID, "gctuner": on, "gomaxprocs": 1}); code != 409 {
+		t.Errorf("GOGC=off in the environment: %d, want 409", code)
+	}
+	if tuner.Enabled || runtime.GOMAXPROCS(0) != procs || last.ID != 0 {
+		t.Fatal("a refused command changed something")
+	}
+	if code, r := post(map[string]any{"decision_id": 11, "boot_id": bootID, "gctuner": map[string]any{"enabled": false}}); code != 200 || r.GCTuner.Blocked != "GOGC=off" {
+		t.Errorf("switching off must always work: %d %+v", code, r.GCTuner)
+	}
+	gcStart = saved
+
+	for name, tc := range map[string]map[string]any{
+		"no budget":  {"enabled": true, "max_gogc": 500, "min_gogc": 50},
+		"min 0":      {"enabled": true, "budget_bytes": 1 << 30, "max_gogc": 500, "min_gogc": 0},
+		"min > max":  {"enabled": true, "budget_bytes": 1 << 30, "max_gogc": 50, "min_gogc": 60},
+		"misspelled": {"enabled": true, "budget": 1 << 30, "max_gogc": 500, "min_gogc": 50},
+	} {
+		if code, _ := post(map[string]any{"decision_id": 20, "boot_id": bootID, "gctuner": tc, "gomaxprocs": 1}); code != 400 {
+			t.Errorf("%s: %d, want 400", name, code)
+		}
+		if tuner.Enabled || runtime.GOMAXPROCS(0) != procs || last.ID != 11 {
+			t.Fatalf("%s: something was changed", name)
+		}
+	}
+}
+
+func TestForceGC(t *testing.T) {
+	reset()
+	defer reset()
+	before := readRuntime().gcCycles
+	code, r := post(map[string]any{"decision_id": 1, "boot_id": bootID, "gctuner": map[string]any{"enabled": false}, "force_gc": true})
+	// gc_ms can be 0 on Windows, whose clock is coarse; being there is what counts.
+	if code != 200 || r.GCMs == nil || *r.GCMs < 0 || r.GCTuner == nil || r.GCTuner.Enabled || r.GOGC != gcStart.gogc || r.StartGOGC != gcStart.gogc {
+		t.Fatalf("%d %+v", code, r)
+	}
+	if readRuntime().gcCycles <= before {
+		t.Error("no GC ran")
+	}
+	if code, r := post(map[string]any{"decision_id": 2, "boot_id": bootID}); code != 200 || r.GCMs != nil {
+		t.Errorf("without force_gc: %d, gc_ms %v", code, r.GCMs)
 	}
 }
 

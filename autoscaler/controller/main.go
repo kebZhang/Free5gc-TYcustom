@@ -22,7 +22,7 @@ import (
 func main() {
 	cfgPath := flag.String("config", "/etc/autoscaler/autoscaler.yaml", "config file")
 	namespace := flag.String("namespace", "free5gc", "namespace of the NFs")
-	listen := flag.String("listen", "127.0.0.1:7071", "address for POST /reset, only meant for this pod")
+	listen := flag.String("listen", "127.0.0.1:7071", "address for POST /reset and POST /gctuner/reset, only meant for this pod")
 	check := flag.Bool("check", false, "only check the config file and the table, then exit")
 	flag.Parse()
 
@@ -35,6 +35,11 @@ func main() {
 		return
 	}
 	cfg.fitToNode(table, runtime.NumCPU()) // the NFs run on the same node
+	// [GCT 1218] The node's memory, for the gctuner budgets; the NFs run on this node too.
+	memTotal, err := readMemTotal("/proc/meminfo")
+	if err != nil && cfg.GCTuner.Enabled {
+		log.Fatalf("gctuner: %v", err)
+	}
 	rc, err := rest.InClusterConfig()
 	if err != nil {
 		log.Fatalf("kubernetes: %v", err)
@@ -55,11 +60,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	c := newController(cfg, table, &kube{api: api, ns: *namespace}, decisions, samples)
+	c.gc.memTotal = memTotal
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /reset", c.serveReset)
+	mux.HandleFunc("POST /gctuner/reset", c.serveGCReset) // [GCT 1218] ~/force_gctuner_gc_1218.sh
 	go func() { log.Fatal(http.ListenAndServe(*listen, mux)) }()
 
-	log.Printf("started: mode=%s, window %d ms, logs in %s", cfg.Mode, cfg.Sampling.IntervalMs, cfg.Log.Dir)
+	log.Printf("started: mode=%s, window %d ms, gctuner=%v (node memory %d MiB, NF budgets %d MiB), logs in %s",
+		cfg.Mode, cfg.Sampling.IntervalMs, cfg.GCTuner.Enabled, memTotal>>20, cfg.GCTuner.Total(memTotal)>>20, cfg.Log.Dir)
 	c.run(ctx)
 	decisions.flush()
 	samples.flush()

@@ -1,5 +1,6 @@
 // Package policy holds the three autoscaler rules (HTTP connections, GOMAXPROCS,
-// instance count) of modify_plan/Autoscaler_3cfg_1216.md, section 6.
+// instance count) of modify_plan/Autoscaler_3cfg_1216.md, section 6, and the
+// gctuner budgets of modify_plan/AS_gctuner_plan_1218.md (gctuner.go).
 //
 // Everything here is plain computation: no network, no clock, no goroutine. The
 // caller passes in what one window measured and gets back what to do. That is

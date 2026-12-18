@@ -341,6 +341,9 @@ type instanceLine struct {
 	CPUCores  float64             `json:"cpu_cores"` // cores this pod used
 	CPUUtil   float64             `json:"cpu_util"`  // cpu_cores / gomaxprocs
 	GC        int64               `json:"gc"`
+	GOGC      int                 `json:"gogc"`                   // [GCT 1218] -1 = off; 0 from an agent without gctuner
+	HeapMB    float64             `json:"heap_live_mb"`           // [GCT 1218] live heap at the end of the last GC
+	BudgetMB  float64             `json:"gc_budget_mb,omitempty"` // [GCT 1218] only while its tuner runs
 	HTTP      map[string]peerLine `json:"http"`
 	Started   int64               `json:"reg_started,omitempty"` // AMF only, like the rest
 	Done      int64               `json:"reg_done,omitempty"`
@@ -387,6 +390,10 @@ func (c *controller) logInstance(in *instance, m, prev *agentMetrics, w window, 
 		DtMs: round2(sec * 1e3), Procs: m.GOMAXPROCS,
 		ReqRate: round2(float64(w.reqs) / sec), SchedWait: round2(w.schedSec / sec), CPUCores: round2(in.cpuCores(1)), CPUUtil: math.Round(in.cpuUtil(1)*1e4) / 1e4,
 		GC: m.GCCycles - prev.GCCycles, HTTP: peers,
+		GOGC: m.GOGC, HeapMB: round2(float64(m.HeapLiveBytes) / (1 << 20)),
+	}
+	if t := m.GCTuner; t != nil && t.Enabled {
+		l.BudgetMB = round2(float64(t.BudgetBytes) / (1 << 20))
 	}
 	e, pe := m.Event[eventName], prev.Event[eventName]
 	l.Started, l.Done = e.Started-pe.Started, e.Done-pe.Done
