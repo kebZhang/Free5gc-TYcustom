@@ -41,7 +41,7 @@ type controller struct {
 	resetDone chan resetReport
 	opDone    chan error
 	// --------------------------------------------------------------------------
-	n         int64 // rounds so far
+	n         int64 // rounds so far; "round" in every line of both log files
 	instances map[string]*instance
 	services  map[string]*service
 	events    []policy.EventWindow // newest last, one per round, as long as scale_in.hold_s
@@ -161,6 +161,7 @@ func (c *controller) round(ctx context.Context) {
 		name string
 		m    *agentMetrics
 		err  error
+		f    fetch
 	}
 	rctx, cancel := context.WithTimeout(ctx, time.Duration(c.cfg.Sampling.TimeoutMs)*time.Millisecond)
 	defer cancel()
@@ -172,14 +173,17 @@ func (c *controller) round(ctx context.Context) {
 		}
 		asked++
 		go func(url string) {
+			sent := c.now()
 			m, err := c.agents.metrics(rctx, url)
-			answers <- answer{name, m, err}
+			answers <- answer{name, m, err, fetch{sent: sent, got: c.now()}}
 		}(c.agentURL(in.pod))
 	}
 	for ; asked > 0; asked-- {
 		// Never waits longer than the timeout: every request ends with rctx.
 		if a := <-answers; a.err == nil {
-			c.onMetrics(ctx, c.instances[a.name], a.m)
+			c.onMetrics(ctx, c.instances[a.name], a.m, a.f)
+		} else {
+			c.logFetchError(c.instances[a.name], a.f, a.err)
 		}
 	}
 
@@ -230,9 +234,17 @@ func (c *controller) applySnapshot(s *snapshot) {
 	}
 }
 
+// fetch is when the controller asked an agent for its counters and when the
+// whole answer was in (read and decoded), or the error came back. Taken in the
+// goroutine that does the request, so the wait of the answer for the main loop
+// is not in it.
+type fetch struct {
+	sent, got time.Time
+}
+
 // onMetrics takes in one instance's counters and decides its connections and
 // GOMAXPROCS.
-func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetrics) {
+func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetrics, f fetch) {
 	in.procs, in.ngap = m.GOMAXPROCS, m.NGAPConns
 	for host, p := range m.HTTP {
 		in.conns[host] = p.Conns
@@ -269,7 +281,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	if !c.resetting {
 		peers = c.tune(ctx, in, m, prev)
 	}
-	c.logInstance(in, m, prev, w, peers)
+	c.logInstance(in, m, prev, w, peers, f)
 }
 
 // tune runs the two per-instance rules (6.1 and 6.3) and sends what they want
@@ -377,7 +389,7 @@ func (c *controller) sendInitial(ctx context.Context, in *instance) {
 func (c *controller) send(ctx context.Context, in *instance, cmd agentCommand, changes []decision, decided time.Time) {
 	cmd.DecisionID = c.nextID()
 	for i := range changes {
-		changes[i].ID, changes[i].NF, changes[i].Pod, changes[i].TDecide = cmd.DecisionID, in.NF, in.Name, stamp(decided)
+		changes[i].ID, changes[i].Round, changes[i].NF, changes[i].Pod, changes[i].TDecide = cmd.DecisionID, c.n, in.NF, in.Name, stamp(decided)
 	}
 	if c.cfg.Mode != "act" {
 		for _, d := range changes {

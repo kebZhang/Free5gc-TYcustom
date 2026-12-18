@@ -16,7 +16,7 @@
 | 资源 | 看什么 | 什么时候改 | 谁执行 | 范围 |
 |---|---|---|---|---|
 | HTTP 连接数（每个源 instance × 每个目标 NF） | 发送端每个请求的平均等锁时间 | 连续 2 个 100 ms 窗口 > 10 µs → +1 条，然后跳过 1 个窗口 | 源 NF 的 agent | 1–8 条，初值 1，只加不减 |
-| GOMAXPROCS（每个 instance） | 该 instance 每秒实际收到的请求数 | 每 500 ms 查一次离线表，**每个 UE 能省 ≥ 1 ms 才改**，否则不动 | 该 instance 的 agent | 32 / 64 / 128<br>初值 AMF 128、UDR 128、其他 32 |
+| GOMAXPROCS（每个 instance） | 该 instance 每秒实际收到的请求数 | 每 500 ms 查一次离线表，**每个 UE 能省 ≥ 1 ms 才改**，否则不动 | 该 instance 的 agent | 32 / 64 / 128<br>初值所有 NF 128（节点逻辑核更少时用逻辑核数） |
 | instance 数（每个 NF service） | 端到端时延 + 每个 instance 的每秒调度等待 | 加：3 个窗口平均时延 > baseline × 1.5，且前两种资源已到最优，且该 service 平均调度等待 > 6，且整机 CPU 余量 > 20%。一次只加一个，先加超得最多的<br>减：三个条件持续 5 s | controller 调 kube-apiserver | 1–2 个，所有 NF |
 
 所有可以调整的值都在一个单独的配置文件里：`autoscaler/config/autoscaler.yaml`（第 7 节）。
@@ -35,7 +35,7 @@
 | 4 | 缩容条件用 N−1 | 6.5 |
 | 5 | HTTP 连接只加不减 | 6.1 |
 | 6 | 这一版不做 GOGC | 2.2 |
-| 7 | 初值：每对 NF 1 条 HTTP 连接；GOMAXPROCS 为 AMF 128、**UDR 128**、其他 NF 32。UDR 在正式部署时也用 128，为了持续观察它能不能自己调到 32。**节点的逻辑核少于 128 时，AMF 和 UDR 的初值改用节点的逻辑核数**（例如 56） | 6.1、6.3 |
+| 7 | 初值：每对 NF 1 条 HTTP 连接；GOMAXPROCS **所有 NF 都是 128**【12-17 改：原来是 AMF 128、UDR 128、其他 32】。**节点的逻辑核少于 128 时，改用节点的逻辑核数**（例如 56） | 6.1、6.3 |
 | 8 | 所有可调的值放进单独的配置文件 | 7 |
 | 9 | controller 收集数据用单独的端口和接口，和现有的 `:6060`（pprof、trace、手动 GC、schedstat）分开 | 4.3 |
 | 10 | 给某个 NF 加 instance 之前，如果表里的最优档比它当前的 GOMAXPROCS 小，并且每个 UE 能省 > 0.1 ms，先降到那一档，不加 instance | 6.4 |
@@ -59,11 +59,11 @@
 | NF | agent 采集 | 调 HTTP 连接（作为发送方） | 调 GOMAXPROCS | 加减 instance |
 |---|---|---|---|---|
 | AMF | ✓，外加端到端时延 | ✓（→AUSF / UDM / PCF） | 保持 128。三组数据里 AMF 都是 128，没有可查的表 | ✓ |
-| AUSF | ✓ | ✓（→UDM） | ✓ 查表，初值 32 | ✓，要先改一处代码（6.4） |
-| UDM | ✓ | ✓（→UDR） | ✓ 查表，初值 32 | ✓ |
-| PCF | ✓ | ✓（→UDR） | ✓ 查表，初值 32 | ✓ |
+| AUSF | ✓ | ✓（→UDM） | ✓ 查表，初值 128 | ✓，要先改一处代码（6.4） |
+| UDM | ✓ | ✓（→UDR） | ✓ 查表，初值 128 | ✓ |
+| PCF | ✓ | ✓（→UDR） | ✓ 查表，初值 128 | ✓ |
 | UDR | ✓ | 注册时不调其他 NF | ✓ 查表，初值 128 | ✓ |
-| NRF、NSSF、SMF、CHF | ✓ | ✓ 同一规则 | 保持 32，没有数据可建表 | ✓ 规则相同。只测注册时它们几乎没有请求，预计不会触发 |
+| NRF、NSSF、SMF、CHF | ✓ | ✓ 同一规则 | 保持初值 128，没有数据可建表 | ✓ 规则相同。只测注册时它们几乎没有请求，预计不会触发 |
 | UPF | ✗（Go 1.21.8 单独编译，也没有 SBI） | ✗ | ✗ | ✗ |
 
 ### 2.2 这一版不做
@@ -220,6 +220,7 @@ gctrace 本身不走端口，是写在 pod 日志里的，所以也不会混在�
 ```json
 {
   "nf": "UDM", "boot_id": "a3f1…", "uptime_ns": 81234567890,
+  "recv": "…T06:20:01.389402Z", "done": "…T06:20:01.389466Z",
   "last_decision": {"id": 1797433201288, "recv": "…T06:20:01.289113Z", "done": "…T06:20:01.289131Z"},
   "gomaxprocs": 32, "req_count": 152340,
   "http": {"free5gc-udr-sbi:8000": {"conns": 3, "req_count": 171382, "waitlock_ns": 913847201}},
@@ -229,6 +230,7 @@ gctrace 本身不走端口，是写在 pod 日志里的，所以也不会混在�
 ```
 
 - `uptime_ns`：controller 用它算窗口的实际长度，不依赖两边的时钟，也不怕某次拉取晚到或丢失。
+- `recv` / `done`（12-18 加）：这次拉取的墙钟时间。`recv` 是请求进到 handler 的时刻，`done` 是计数器读完、开始写回复的时刻（和 `uptime_ns` 是同一刻）。和指令回复里的 `recv` / `done` 是同一个意思。controller 原样写进 samples（见 5.5）。12-18 之前编的 NF 没有这两个字段，controller 照常工作，日志里这两项留空。
 - `boot_id`：每次进程启动都不同。变了就说明进程重启过，controller 丢掉旧的累计值重新开始。
 - `last_decision`：最近一次执行的下发编号，以及收到和做完的时间。编号为 0 表示还没收到过任何下发。某次回复丢了的时候，controller 下一轮拉数据能从这里补上时间。编号用 controller 发送时的毫秒时间戳，不从 1 开始数；否则 controller 重启后编号变小，agent 会把新指令当成旧的拒绝掉。controller 只对编号为 0 的进程发一次初值（第 7 节的 `initial`）。这样 controller 自己重启时，不会把已经加到 5 条的连接改回 1 条【补充】。
 
@@ -335,7 +337,7 @@ controller 重启后先读各 agent 的当前值再开始判断，不需要把�
 **决策日志单独一个文件：`autoscaler_decisions.txt`**，每个动作一行：
 
 ```json
-{"id": 1797433201389, "nf": "UDR", "pod": "free5gc-udr-7d9c…", "type": "gomaxprocs", "from": 128, "to": 32,
+{"id": 1797433201389, "round": 4821, "nf": "UDR", "pod": "free5gc-udr-7d9c…", "type": "gomaxprocs", "from": 128, "to": 32,
  "reason": "req_rate=14650/s gain=1.22ms/UE",
  "t_decide": "…01.388902Z", "t_send": "…01.389015Z", "t_recv": "…01.390207Z", "t_done": "…01.390251Z", "t_reply": "…01.390498Z",
  "result": "ok"}
@@ -353,9 +355,31 @@ controller 重启后先读各 agent 的当前值再开始判断，不需要把�
 - 加减 instance 时没有 agent 参与，`t_recv` / `t_done` 留空，`t_reply` 是 kube-apiserver 的回复时间。新 pod 就绪时另写一行 `pod_ready`。
 - 所有 pod 在同一台机器上，用的是同一个时钟，这些时间可以直接相减。
 
-**怎么做到不影响 NF 的时延**：NF 不写这个日志。agent 只在收到和做完时各读一次时钟，放在回复里带回去，由 controller 写文件。controller 这边也是异步的：主循环只把这一行放进队列，由单独的 goroutine 写。
+**怎么做到不影响 NF 的时延**：NF 不写这个日志。agent 只在收到和做完时各读一次时钟，放在回复里带回去，由 controller 写文件。controller 这边也是异步的：主循环只把这一行放进队列，连转成 JSON 也由写文件的那个 goroutine 做（12-18 起；之前是在主循环里转好再放进队列）。队列满了就丢行，丢了多少每 200 ms 打一次到 controller 的 stderr。
 
 另有一个文件 `autoscaler_samples.txt`，每轮每个 instance 写一行窗口值，画图和排查时用。
+
+**拉数据的时间（12-18 加）**：samples 里每个 instance 行带上这次拉取的四个时间，和指令的四个时间一一对应，同一个时钟，可以直接相减：
+
+| 拉数据（samples instance 行） | 谁记 | 含义 | 对应的指令时间（decisions） |
+|---|---|---|---|
+| `t_send` | controller | 发出 GET metrics（拉取 goroutine 里，发请求前） | `t_send` |
+| `t_recv` | NF 的 agent | 请求进到 handler | `t_recv` |
+| `t_done` | NF 的 agent | 计数器读完、开始写回复 | `t_done` |
+| `t_reply` | controller | 回复读完并解析完（拉取 goroutine 里） | `t_reply` |
+| `t` | controller | 这个回复在主循环里处理完（算完差值、跑完 HTTP / GOMAXPROCS 规则），比 `t_reply` 晚 | — |
+
+所以 `t_recv − t_send` 是去程，`t_done − t_recv` 是 agent 处理，`t_reply − t_done` 是回程，`t − t_reply` 是主循环处理这个回复用的时间（含排在同一轮其他回复后面的等待）。12-18 之前编的 NF 不返回 `t_recv` / `t_done`，这两项不写。
+
+拉取失败（超过 `timeout_ms`、pod 没了、agent 拒绝）时，samples 写一行 `"type": "fetch_error"`，带 `nf`、`pod`、`t_send`、`t_reply`（出错返回的时刻）和 `error`。之前失败的拉取什么都不留。
+
+**轮次号 `round`（12-18 加）**：两个文件的每一行（samples 的 `instance` / `fetch_error` / `round` 行，decisions 的每一行）都带 controller 的轮次号，每 100 ms 加 1。用它对齐拉数据和决策，不用再按时间猜：
+
+- `http_conn` / `gomaxprocs` / `initial` 这类改单个 instance 的决策：samples 里**同一个 `round`、同一个 `pod`** 的 instance 行，就是这条决策依据的那次读数。决策器端的时间：`t_decide − t_reply` 是等主循环 + 算窗口，`t_send − t_decide` 是跑规则 + 起发送 goroutine。
+  - 例外：`initial` 是第一次接触这个进程时发的，那一轮没有 instance 行（没有上一次读数可减）。
+- `scale_out` / `scale_in` / `alert` / `pod_ready` / `reset`：对应同一个 `round` 的 round 行（所有 instance 的数据到齐、instance 规则跑完）。
+- 同一条指令改了几项时，会有几行同一个 `id`、同一个 `round` 的决策；统计延迟时按 `id` 去重。
+- controller 重启后 `round` 从 1 重新数，同一个文件里 `round` 变小就是 controller 重启过；对齐时只在同一次 controller 运行内对齐。
 
 两个文件都写到宿主机的 `/local/autoscaler_log/`，controller 重启不会丢。
 
@@ -379,7 +403,7 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 
 1. 暂停所有自动调整；
 2. 每个 NF 的 instance 数改回 1，等多余的 pod 退出；
-3. 每个 NF 的 HTTP 连接数改回 1 条，GOMAXPROCS 改回初值（AMF 128、UDR 128、其他 32）。多出来的连接不再分配请求，空闲 500 ms 后自己断开；
+3. 每个 NF 的 HTTP 连接数改回 1 条，GOMAXPROCS 改回初值（所有 NF 128）。多出来的连接不再分配请求，空闲 500 ms 后自己断开；
 4. 清空 controller 里的计数和冷却期，恢复自动调整，在决策日志里写一行 `reset`，方便分清是哪一轮实验；
 5. 脚本打印每个 NF 复位后的 instance 数、GOMAXPROCS 和连接数。有一项不对就报错退出。
 
@@ -473,7 +497,7 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 
 ### 6.3 GOMAXPROCS：在线查表
 
-初值 AMF 128、UDR 128、其他 NF 32。每 500 ms，对每个 AUSF / UDM / UDR / PCF instance：
+初值所有 NF 128【12-17 改】。每 500 ms，对每个 AUSF / UDM / UDR / PCF instance：
 
 ```
 请求速率 = 最近 500 ms 的 req_count 增量 ÷ 实际时长
@@ -486,7 +510,7 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 ```
 
 - 1 ms 大约是注册时延（36–72 ms）的 1.4%–2.8%。每个 NF 可以单独设。
-- 表的第一行对应 RQ1000：UDR 约 10k 请求/s、UDM 约 8k、AUSF 约 2k、PCF 约 1k。低于这个速率时保持当前值，也就是初值：UDR 是 128，其他是 32。
+- 表的第一行对应 RQ1000：UDR 约 10k 请求/s、UDM 约 8k、AUSF 约 2k、PCF 约 1k。低于这个速率时保持当前值，也就是初值 128。
 - 表的横轴是**单个 instance** 的速率，所以加 instance 后，每个 instance 按自己实际收到的速率查表，不需要特殊处理。
 
 **节点逻辑核少于 128 时**（例如 c6320 是 56）：controller 启动时把初值和表都按核数调整。初值超过核数的改成核数；表里超过核数的档（64、128）去掉，再加一档等于核数的，数值在相邻两档之间按直线估算（56 用 32 和 64 估）。这样 UDR 从 56 开始也能和 32 比较。56 这一档是估出来的，而且整张表是在 128 核的 r6525 上测的，在别的机器上只能当参考，准确的做法是在那台机器上重新建表。
@@ -498,9 +522,10 @@ func DecideInstance(svcs []ServiceWindow, e2e EventWindow, cpuFree float64, c In
 | NF | 初值 | 结果 |
 |---|---|---|
 | UDR | 128 | **约 14.0k 请求/s（RQ1400 左右）时改成 32**，之后不再变 |
-| UDM | 32 | 一直不改 |
-| AUSF | 32 | 一直不改 |
-| PCF | 32 | 一直不改 |
+| UDM | 128 | **只在 12.2k–13.1k 请求/s（约 1530–1640 UE/s，RQ1600 附近）时改成 32**；RQ1400、RQ2000 时好处只有 0.5–0.6 ms，不改，留在 128 |
+| AUSF | 128 | 一直不改（最多省 0.25 ms） |
+| PCF | 128 | 一直不改（最多省 0.02 ms） |
+| AMF、NRF、NSSF、SMF、CHF | 128 | 不在表里，一直不改 |
 
 - RQ1400 时 UDR 实际收到 14.1k 请求/s，刚好在切换点上，可能切也可能不切。要稳定看到切换，用 RQ1600。
 - 改成 32 以后，负载再降下来也不会改回 128，因为低负载下 128 没有好处。
@@ -646,7 +671,7 @@ http_conn:                     # 规则见 6.1
 
 gomaxprocs:                    # 规则见 6.3
   enabled: true
-  initial: {AMF: 128, UDR: 128, default: 32}   # 节点逻辑核比它少时, 用节点的逻辑核数
+  initial: {default: 128}      # 所有 NF; 节点逻辑核比它少时, 用节点的逻辑核数
   table_file: gomaxprocs_table.json   # 离线表; 表里没有的 NF 不调
   decide_interval_ms: 500      # 多久查一次表, 要是 interval_ms 的整数倍
   min_gain_ms_per_ue: {default: 1}    # 每个 UE 至少省这么多才改; 可以单独写某个 NF, 例如 UDR: 0.5
@@ -685,7 +710,7 @@ log:
 - **`enabled: false` 也会发初值**，只是之后不再调整。所以"固定 8 条连接 + 固定 32"这种对照组，改 `http_conn.enabled: false`、`http_conn.initial: 8` 和 `gomaxprocs` 的对应两项就行，不用重编镜像。
 - **写错了怎么办**：controller 启动时检查。字段名拼错、数值超范围、`decide_interval_ms` 不是 `interval_ms` 的整数倍，都直接报错退出，不会悄悄用默认值。
 - **改 `interval_ms` 时要注意**：`windows_over`、`windows` 这些是按窗口个数算的。窗口从 100 ms 改成 200 ms，"3 个窗口"就从 300 ms 变成 600 ms。
-- **GOMAXPROCS 初值**：pod 的环境变量也要设成同样的值，否则启动时会多一次 STW。现有的 values 文件和 Update 脚本里 UDR 都是 32，所以新加了 `Update_opengctrace_AMF128UDR128_32_GCon.sh`。它也按节点的逻辑核数（`nproc`）封顶，和 controller 一致。两边不一致时以这个配置文件为准。
+- **GOMAXPROCS 初值**：pod 的环境变量也要设成同样的值，否则启动时会多一次 STW。所有 NF 都是 128 以后【12-17】，用 `Update_opengctrace_Max128_GCon.sh`，它也按节点的逻辑核数（`nproc`）封顶，和 controller 一致（12-16 到 12-17 用的是 `Update_opengctrace_AMF128UDR128_32_GCon.sh`）。两边不一致时以这个配置文件为准。
 - **不在这个文件里的**：NF 停止时的等待时间（6.5 节的 1 s 和 10 s）。它在 NF 进程里执行，controller 不在时也要能用，所以是 agent 里的常量。
 
 来源：除了下面几项是我补的默认值，其余都来自你的需求。补的是：`timeout_ms`、`agent_port`、`min_requests_per_window`、`confirm_rounds`、`wait_pod_ready`、`pod_ready_timeout_s`、`cooldown_s`、`baseline_ms` 的数值、`mode`。
@@ -724,7 +749,7 @@ log:
 | AMF 另外 4 个文件 | 注册时延的起点（`nas/handler.go`）和终点（`gmm/message/send.go`）、gNB 数（`ngap/service/service.go`）、`context/amf_ue.go` 加一个字段 |
 | AUSF 另外 3 个文件 | 第二步认证的地址改成本 pod 的 IP（6.4） |
 | `Build/` | `Dockerfile.custom` 加检查和复位脚本；新增 `Dockerfile.autoscaler`、`build_autoscaler.sh` |
-| `cloudlab/K8s/` | 两份 `Free5gc_K8s_Setup.sh` 多传 6 个文件；`deploy_newtar.sh` 和两个旧 Update 脚本会更新 `~/reset_autoscaler.sh`；新增 `Update_opengctrace_AMF128UDR128_32_GCon.sh` |
+| `cloudlab/K8s/` | 两份 `Free5gc_K8s_Setup.sh` 多传 6 个文件；`deploy_newtar.sh` 和两个旧 Update 脚本会更新 `~/reset_autoscaler.sh`；新增 `Update_opengctrace_AMF128UDR128_32_GCon.sh`（12-17 起初值改成全 128 后，改用 `Update_opengctrace_Max128_GCon.sh`，并给它加了 `nproc` 封顶） |
 | `cloudlab/Ty_log/Free5gc/Autoscaler/GOMAXPROCS_table/`（新） | 建表脚本和结果 |
 
 代码统一标 `[AS 1216]`，被替换的原代码注释保留。关掉整个 agent：把 `autoscaler/agent/agent.go` 的 `Enabled` 改成 false，和 `accesslog.Enabled` 无关。
@@ -785,7 +810,7 @@ bash Build/build_5gc_autoscaler.sh NF1HTTP_alllog_autoscaler_1216v1   # 一次�
 
 ```bash
 ./deploy_newtar.sh free5gc-custom-v4.2.2-NF1HTTP_alllog_autoscaler_1216v1.tar
-./Update_opengctrace_AMF128UDR128_32_GCon.sh
+./Update_opengctrace_Max128_GCon.sh
 ~/autoscaler/deploy_autoscaler.sh ~/free5gc-autoscaler-NF1HTTP_alllog_autoscaler_1216v1.tar
 ```
 

@@ -4,7 +4,7 @@ set -euo pipefail
 # ============================================================
 # Put the core back to the start of an experiment:
 #   1 instance per NF, http_conn.initial connections per NF pair (1),
-#   gomaxprocs.initial (AMF 128, UDR 128, others 32).
+#   gomaxprocs.initial (every NF 128, or all the node has if that is less).
 # The values are the "initial" ones of the running controller's config.
 #
 # Usage (ON the k8s node, without load):  ~/reset_autoscaler.sh

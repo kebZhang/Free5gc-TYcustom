@@ -33,7 +33,7 @@ http_conn:                     # plan section 6.1
 
 gomaxprocs:                    # plan section 6.3
   enabled: true                # false = keep "initial" forever
-  initial: {AMF: 128, UDR: 128, default: 32}   # a node with fewer logical CPUs than this: all it has instead
+  initial: {default: 128}      # every NF; a node with fewer logical CPUs than this: all it has instead
   table_file: gomaxprocs_table.json   # offline table; an NF that is not in it is never changed
   decide_interval_ms: 500      # look the table up this often; must be a multiple of interval_ms
   min_gain_ms_per_ue: {default: 1}    # change only if one UE gains at least this much; per NF e.g. {default: 1, UDR: 0.5}

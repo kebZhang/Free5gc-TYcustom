@@ -86,9 +86,15 @@ func TestMetrics(t *testing.T) {
 	EventDone("registration", 3*time.Second)
 	SetNGAPConns(func() int32 { return 7 })
 
+	before := time.Now()
 	m := get(t)
 	if m.NF != "UDM" || m.ReqCount != 42 || m.GOMAXPROCS != runtime.GOMAXPROCS(0) || m.BootID == "" || m.UptimeNs <= 0 {
 		t.Errorf("%+v", m)
+	}
+	recv, err1 := time.Parse(time.RFC3339Nano, m.Recv)
+	done, err2 := time.Parse(time.RFC3339Nano, m.Done)
+	if err1 != nil || err2 != nil || recv.Before(before.Truncate(time.Microsecond)) || done.Before(recv) || done.After(time.Now()) {
+		t.Errorf("recv %q done %q", m.Recv, m.Done)
 	}
 	if p := m.HTTP["udr:8000"]; p != (peerMetrics{Conns: 1, ReqCount: 2, WaitlockNs: 5000}) {
 		t.Errorf("peer: %+v", p)

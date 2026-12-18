@@ -16,6 +16,8 @@ type agentMetrics struct {
 	NF           string `json:"nf"`
 	BootID       string `json:"boot_id"`
 	UptimeNs     int64  `json:"uptime_ns"`
+	Recv         string `json:"recv"` // the agent got this request; empty from an agent built before 12-18
+	Done         string `json:"done"` // the agent read its counters and wrote the answer
 	LastDecision struct {
 		ID   int64  `json:"id"`
 		Recv string `json:"recv"`

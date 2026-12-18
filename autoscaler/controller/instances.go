@@ -169,7 +169,7 @@ func (c *controller) decideScaleOut(ctx context.Context) {
 
 // note logs something that needs no command.
 func (c *controller) note(kind, nf, podName, text string) {
-	c.decisions.write(decision{ID: c.nextID(), NF: nf, Pod: podName, Type: kind, Reason: text, TDecide: stamp(c.now()), Result: "ok"})
+	c.decisions.write(decision{ID: c.nextID(), Round: c.n, NF: nf, Pod: podName, Type: kind, Reason: text, TDecide: stamp(c.now()), Result: "ok"})
 }
 
 // stepDown lowers GOMAXPROCS of the NF that is about to get an instance, if the
@@ -201,7 +201,7 @@ func (c *controller) waitForNewWindows(skip int64) {
 
 func (c *controller) startScaleOut(ctx context.Context, v policy.Verdict) {
 	from := c.services[v.NF].replicas
-	d := decision{ID: c.nextID(), NF: v.NF, Type: "scale_out", From: from, To: from + 1, Reason: v.Reason, TDecide: stamp(c.now())}
+	d := decision{ID: c.nextID(), Round: c.n, NF: v.NF, Type: "scale_out", From: from, To: from + 1, Reason: v.Reason, TDecide: stamp(c.now())}
 	if c.cfg.Mode != "act" {
 		d.Result = "observe"
 		c.decisions.write(d)
@@ -217,7 +217,7 @@ func (c *controller) startScaleOut(ctx context.Context, v policy.Verdict) {
 
 func (c *controller) startScaleIn(ctx context.Context, victim *instance, reason string) {
 	from := c.services[victim.NF].replicas
-	d := decision{ID: c.nextID(), NF: victim.NF, Pod: victim.Name, Type: "scale_in", From: from, To: from - 1, Reason: reason, TDecide: stamp(c.now())}
+	d := decision{ID: c.nextID(), Round: c.n, NF: victim.NF, Pod: victim.Name, Type: "scale_in", From: from, To: from - 1, Reason: reason, TDecide: stamp(c.now())}
 	if c.cfg.Mode != "act" {
 		d.Result = "observe"
 		c.decisions.write(d)
@@ -315,11 +315,25 @@ type peerLine struct {
 }
 
 // instanceLine is one window of one instance.
+//
+// The reading itself has the same four times as a command in
+// autoscaler_decisions.txt: TSend (controller sends the request), TRecv (the
+// agent got it), TDone (the agent read its counters and writes the answer),
+// TReply (the controller has the whole answer, decoded). T is later: the answer
+// has also been through the HTTP and GOMAXPROCS rules. All from one clock.
+//
+// Round is the controller's round, as in every line of both log files: a
+// decision with the same round and pod was made from this reading.
 type instanceLine struct {
 	T         string              `json:"t"`
 	Type      string              `json:"type"` // instance
+	Round     int64               `json:"round"`
 	NF        string              `json:"nf"`
 	Pod       string              `json:"pod"`
+	TSend     string              `json:"t_send"`
+	TRecv     string              `json:"t_recv,omitempty"` // empty from an agent built before 12-18
+	TDone     string              `json:"t_done,omitempty"`
+	TReply    string              `json:"t_reply"`
 	DtMs      float64             `json:"dt_ms"`
 	Procs     int                 `json:"gomaxprocs"`
 	ReqRate   float64             `json:"req_rate"`
@@ -334,10 +348,30 @@ type instanceLine struct {
 	Buckets   []int64             `json:"reg_buckets,omitempty"` // bounds: bucketsMs in autoscaler/agent/event.go
 }
 
+// fetchErrorLine is a reading that failed: no answer within timeout_ms, the pod
+// is gone, or the agent refused. The next answer covers the longer window, so
+// nothing is lost, but without this line the failure would leave no trace.
+type fetchErrorLine struct {
+	T      string `json:"t"`
+	Type   string `json:"type"` // fetch_error
+	Round  int64  `json:"round"`
+	NF     string `json:"nf"`
+	Pod    string `json:"pod"`
+	TSend  string `json:"t_send"`
+	TReply string `json:"t_reply"` // when the error came back
+	Error  string `json:"error"`
+}
+
+func (c *controller) logFetchError(in *instance, f fetch, err error) {
+	c.samples.write(fetchErrorLine{T: stamp(c.now()), Type: "fetch_error", Round: c.n, NF: in.NF, Pod: in.Name,
+		TSend: stamp(f.sent), TReply: stamp(f.got), Error: err.Error()})
+}
+
 // roundLine is what the instance rules saw in one round.
 type roundLine struct {
 	T        string         `json:"t"`
 	Type     string         `json:"type"` // round
+	Round    int64          `json:"round"`
 	CPUFree  float64        `json:"cpu_free"`
 	Done     int64          `json:"reg_done"`    // last scale_out.windows windows
 	MeanMs   float64        `json:"reg_mean_ms"` // last scale_out.windows windows
@@ -345,10 +379,12 @@ type roundLine struct {
 	Replicas map[string]int `json:"replicas"`
 }
 
-func (c *controller) logInstance(in *instance, m, prev *agentMetrics, w window, peers map[string]peerLine) {
+func (c *controller) logInstance(in *instance, m, prev *agentMetrics, w window, peers map[string]peerLine, f fetch) {
 	sec := w.dt.Seconds()
 	l := instanceLine{
-		T: stamp(c.now()), Type: "instance", NF: in.NF, Pod: in.Name, DtMs: round2(sec * 1e3), Procs: m.GOMAXPROCS,
+		T: stamp(c.now()), Type: "instance", Round: c.n, NF: in.NF, Pod: in.Name,
+		TSend: stamp(f.sent), TRecv: m.Recv, TDone: m.Done, TReply: stamp(f.got),
+		DtMs: round2(sec * 1e3), Procs: m.GOMAXPROCS,
 		ReqRate: round2(float64(w.reqs) / sec), SchedWait: round2(w.schedSec / sec), CPUCores: round2(in.cpuCores(1)), CPUUtil: math.Round(in.cpuUtil(1)*1e4) / 1e4,
 		GC: m.GCCycles - prev.GCCycles, HTTP: peers,
 	}
@@ -368,7 +404,7 @@ func (c *controller) logInstance(in *instance, m, prev *agentMetrics, w window, 
 
 func (c *controller) logRound() {
 	e := c.lastEvents(c.cfg.Instance.ScaleOut.Windows)
-	l := roundLine{T: stamp(c.now()), Type: "round", Done: e.Done, MeanMs: round2(e.MeanMs()), Tuned: c.tuned(), Replicas: map[string]int{}}
+	l := roundLine{T: stamp(c.now()), Type: "round", Round: c.n, Done: e.Done, MeanMs: round2(e.MeanMs()), Tuned: c.tuned(), Replicas: map[string]int{}}
 	if n := len(c.cpuFree); n > 0 {
 		l.CPUFree = round2(c.cpuFree[n-1])
 	}

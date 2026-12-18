@@ -52,7 +52,7 @@ func (c *controller) endReset(rep resetReport) {
 	c.events, c.cpuFree, c.lastAlert = nil, nil, time.Time{}
 	c.waitForNewWindows(1)
 	c.resetting = false
-	d := decision{ID: c.nextID(), NF: "ALL", Type: "reset", TDecide: stamp(c.now()), Result: "ok"}
+	d := decision{ID: c.nextID(), Round: c.n, NF: "ALL", Type: "reset", TDecide: stamp(c.now()), Result: "ok"}
 	if !rep.OK {
 		d.Result = rep.Error
 	}

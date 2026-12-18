@@ -10,10 +10,11 @@ import (
 )
 
 // jsonLog appends JSON lines to a file from its own goroutine. write never
-// blocks: the deciding loop must not wait for a disk. Lines that find the queue
-// full are dropped and counted.
+// blocks and does not even encode: the deciding loop must not wait for a disk,
+// so it only hands the value over, and the log's goroutine turns it into JSON
+// and writes it. Lines that find the queue full are dropped and counted.
 type jsonLog struct {
-	lines   chan []byte
+	lines   chan any
 	flushed chan chan struct{}
 	dropped atomic.Int64
 }
@@ -23,19 +24,17 @@ func openJSONLog(path string) (*jsonLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &jsonLog{lines: make(chan []byte, 1<<14), flushed: make(chan chan struct{})}
+	l := &jsonLog{lines: make(chan any, 1<<14), flushed: make(chan chan struct{})}
 	go l.run(f)
 	return l, nil
 }
 
+// write queues v. It is encoded later, in another goroutine: the caller must not
+// change v, or a map or slice in it, afterwards. Every line type here is built
+// fresh for the call.
 func (l *jsonLog) write(v any) {
-	b, err := json.Marshal(v)
-	if err != nil {
-		log.Printf("log line lost: %v", err)
-		return
-	}
 	select {
-	case l.lines <- append(b, '\n'):
+	case l.lines <- v:
 	default:
 		l.dropped.Add(1)
 	}
@@ -50,8 +49,13 @@ func (l *jsonLog) flush() {
 
 func (l *jsonLog) run(f *os.File) {
 	w := bufio.NewWriterSize(f, 1<<16)
-	put := func(b []byte) {
-		if _, err := w.Write(b); err != nil {
+	put := func(v any) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			log.Printf("%s: line lost: %v", f.Name(), err)
+			return
+		}
+		if _, err := w.Write(append(b, '\n')); err != nil {
 			log.Printf("%s: %v", f.Name(), err)
 		}
 	}
@@ -77,7 +81,12 @@ func (l *jsonLog) run(f *os.File) {
 
 // decision is one line of autoscaler_decisions.txt: one change of one thing.
 type decision struct {
-	ID     int64  `json:"id"`
+	ID int64 `json:"id"`
+	// Round of the controller in which it was decided; the same number as in the
+	// lines of autoscaler_samples.txt. For a change of one instance (http_conn,
+	// gomaxprocs, initial) the instance line with the same round and pod is the
+	// reading it was decided from. Starts again at 1 when the controller restarts.
+	Round  int64  `json:"round"`
 	NF     string `json:"nf"`
 	Pod    string `json:"pod,omitempty"`
 	Type   string `json:"type"` // http_conn gomaxprocs scale_out scale_in initial reset pod_ready alert

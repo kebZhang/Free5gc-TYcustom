@@ -139,9 +139,15 @@ func handler() http.Handler {
 }
 
 type metricsReply struct {
-	NF            string                 `json:"nf"`
-	BootID        string                 `json:"boot_id"`
-	UptimeNs      int64                  `json:"uptime_ns"`
+	NF       string `json:"nf"`
+	BootID   string `json:"boot_id"`
+	UptimeNs int64  `json:"uptime_ns"`
+	// Wall-clock times of this reading, like recv/done of a command: Recv = the
+	// request reached the handler, Done = the counters are read and the answer is
+	// about to be written (the same instant as UptimeNs). The controller runs on
+	// the same machine, so they can be subtracted from its own times.
+	Recv          string                 `json:"recv"`
+	Done          string                 `json:"done"`
 	Collecting    bool                   `json:"collecting"` // before this reading, which turns it on
 	LastDecision  lastDecision           `json:"last_decision"`
 	GOMAXPROCS    int                    `json:"gomaxprocs"`
@@ -158,6 +164,7 @@ type metricsReply struct {
 }
 
 func handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	recv := time.Now()
 	before := asked()
 	m := metricsReply{
 		NF:         opts.NF,
@@ -180,7 +187,9 @@ func handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	configMu.Lock()
 	m.LastDecision = last
 	configMu.Unlock()
-	m.UptimeNs = int64(time.Since(startTime)) // monotonic, taken next to the counters
+	done := time.Now()
+	m.UptimeNs = int64(done.Sub(startTime)) // monotonic, taken next to the counters
+	m.Recv, m.Done = stamp(recv), stamp(done)
 	writeJSON(w, http.StatusOK, m)
 }
 

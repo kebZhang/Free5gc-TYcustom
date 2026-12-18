@@ -54,9 +54,12 @@ func newFakeNF(t *testing.T, nf string, procs int) *fakeNF {
 	}{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /agent/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		recv := stamp(time.Now())
 		f.mu.Lock()
 		d := f.delay
-		raw, _ := json.Marshal(f.m)
+		m := f.m
+		m.Recv, m.Done = recv, stamp(time.Now())
+		raw, _ := json.Marshal(m)
 		f.mu.Unlock()
 		time.Sleep(d)
 		w.Write(raw)
@@ -309,6 +312,24 @@ func (w *world) log() []decision {
 	return ds
 }
 
+// samples returns the lines of autoscaler_samples.txt so far, of every type.
+func (w *world) samples() []instanceLine {
+	w.c.samples.flush()
+	raw, err := os.ReadFile(filepath.Join(w.dir, "samples"))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var ls []instanceLine
+	for line := range strings.Lines(string(raw)) {
+		var l instanceLine
+		if err := json.Unmarshal([]byte(line), &l); err != nil {
+			w.t.Fatalf("%v in %q", err, line)
+		}
+		ls = append(ls, l)
+	}
+	return ls
+}
+
 func (w *world) summary() string {
 	var s []string
 	for _, d := range w.log() {
@@ -324,7 +345,7 @@ func TestNewProcessGetsInitialValues(t *testing.T) {
 	amf, udr, udm := w.add("AMF", 1), w.add("UDR", 1), w.add("UDM", 1)
 	udm.m.HTTP[udrHost] = agentPeer{Conns: 5}
 	w.rounds(1)
-	for nf, f := range map[*fakeNF]int{amf: 128, udr: 128, udm: 32} {
+	for nf, f := range map[*fakeNF]int{amf: 128, udr: 128, udm: 128} {
 		if procs, _, n := nf.get(); procs != f || n != 1 {
 			t.Errorf("%s: GOMAXPROCS %d after %d commands, want %d after 1", nf.m.NF, procs, n, f)
 		}
@@ -341,18 +362,18 @@ func TestNewProcessGetsInitialValues(t *testing.T) {
 	udm.m.BootID, udm.m.LastDecision.ID, udm.m.GOMAXPROCS, udm.m.UptimeNs = "boot-2", 0, 7, 0
 	udm.mu.Unlock()
 	w.rounds(1)
-	if procs, _, _ := udm.get(); procs != 32 {
+	if procs, _, _ := udm.get(); procs != 128 {
 		t.Errorf("after a restart: GOMAXPROCS %d", procs)
 	}
 }
 
-// A node with 56 logical CPUs: AMF and UDR start with 56 instead of 128, reset
+// A node with 56 logical CPUs: every NF starts with 56 instead of 128, reset
 // goes back to 56, and the UDR can still be brought down from there.
 func TestFewerCPUsThanInitial(t *testing.T) {
 	w := newWorld(t, func(c *config) { c.Proc.MinGainMsPerUE["UDR"] = 0.5 })
 	w.cfg.fitToNode(w.table, 56)
 	nfs := map[string]*fakeNF{"AMF": w.add("AMF", 128), "UDR": w.add("UDR", 128), "UDM": w.add("UDM", 32)}
-	want := map[string]int{"AMF": 56, "UDR": 56, "UDM": 32}
+	want := map[string]int{"AMF": 56, "UDR": 56, "UDM": 56}
 	w.rounds(3)
 	for nf, f := range nfs {
 		if procs, _, _ := f.get(); procs != want[nf] {
@@ -400,6 +421,25 @@ func TestConnectionsRampAndAreLogged(t *testing.T) {
 			t.Errorf("ids do not grow: %d after %d", d.ID, ds[i-1].ID)
 		}
 	}
+	// Every change of an instance finds, by round and pod, the reading it was
+	// decided from, and was decided between the answer and the end of its rules.
+	readings := map[[2]string]instanceLine{}
+	for _, l := range w.samples() {
+		if l.Type == "instance" {
+			readings[[2]string{fmt.Sprint(l.Round), l.Pod}] = l
+		}
+	}
+	for _, d := range ds {
+		l, ok := readings[[2]string{fmt.Sprint(d.Round), d.Pod}]
+		if !ok || d.Round == 0 {
+			t.Errorf("no reading of %s in round %d", d.Pod, d.Round)
+			continue
+		}
+		at := func(s string) time.Time { v, _ := time.Parse(time.RFC3339Nano, s); return v }
+		if at(d.TDecide).Before(at(l.TReply)) || at(l.T).Before(at(d.TDecide)) {
+			t.Errorf("round %d: answer %s, decided %s, rules done %s", d.Round, l.TReply, d.TDecide, l.T)
+		}
+	}
 
 	// A restarted controller must leave the tuned values alone, and its commands
 	// must not look older than the previous ones.
@@ -412,8 +452,8 @@ func TestConnectionsRampAndAreLogged(t *testing.T) {
 
 func TestGOMAXPROCSFollowsTheTable(t *testing.T) {
 	w := newWorld(t, nil)
-	udr, udm := w.add("UDR", 128), w.add("UDM", 32)
-	udr.reqs, udm.reqs = 1600, 1250 // 16.0k/s and 12.5k/s
+	udr, udm := w.add("UDR", 128), w.add("UDM", 128)
+	udr.reqs, udm.reqs = 1600, 1100 // 16.0k/s; 11.0k/s, where 32 gains the UDM only ~0.5 ms per UE
 	w.rounds(1 + 9)
 	if procs, _, _ := udr.get(); procs != 128 {
 		t.Fatal("changed before the second look at the table")
@@ -431,7 +471,7 @@ func TestGOMAXPROCSFollowsTheTable(t *testing.T) {
 // Every pod has its own CPU usage, also two pods of the same NF, and a window
 // that was missed is spread over the longer time, not lost.
 func TestCPUUsagePerPod(t *testing.T) {
-	w := newWorld(t, nil)
+	w := newWorld(t, func(c *config) { c.Proc.Initial["UDM"] = 32 })
 	a, b := w.add("UDM", 32), w.add("UDM", 32)
 	w.want["UDM"] = 2
 	a.cores, b.cores = 8, 2
@@ -460,22 +500,51 @@ func TestCPUUsagePerPod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := map[string]int{}
+	lines, failed := map[string]int{}, map[string]int{}
+	read := map[[2]any]bool{} // pod, round
+	var failedRound int64
 	for line := range strings.Lines(string(raw)) {
 		var l instanceLine
 		if err := json.Unmarshal([]byte(line), &l); err != nil {
 			t.Fatal(err)
 		}
+		if l.Type == "fetch_error" {
+			var e fetchErrorLine
+			json.Unmarshal([]byte(line), &e)
+			if e.TSend == "" || e.TReply == "" || e.Error == "" || e.Round == 0 {
+				t.Errorf("fetch_error without its round, times or error: %s", line)
+			}
+			failed[e.Pod]++
+			failedRound = e.Round
+		}
 		if l.Type != "instance" {
 			continue
 		}
 		lines[l.Pod]++
+		read[[2]any{l.Pod, l.Round}] = true
 		if l.CPUCores != want[l.Pod] || l.CPUUtil != want[l.Pod]/32 {
 			t.Errorf("%+v", l)
+		}
+		// The four times of the reading, in order where they come from one clock.
+		var ts [4]time.Time
+		for i, s := range []string{l.TSend, l.TRecv, l.TDone, l.TReply} {
+			if ts[i], err = time.Parse(time.RFC3339Nano, s); err != nil {
+				t.Fatalf("time %d of the reading: %q", i+1, s)
+			}
+		}
+		if ts[2].Before(ts[1]) || ts[3].Before(ts[0]) {
+			t.Errorf("times out of order: %s", line)
 		}
 	}
 	if lines["free5gc-udm-1"] != 5 || lines["free5gc-udm-2"] != 4 {
 		t.Errorf("lines per pod: %v, want 5 and 4", lines)
+	}
+	if len(failed) != 1 || failed["free5gc-udm-2"] != 1 {
+		t.Errorf("fetch_error lines: %v, want one for free5gc-udm-2", failed)
+	}
+	if !read[[2]any{"free5gc-udm-1", failedRound}] || read[[2]any{"free5gc-udm-2", failedRound}] {
+		t.Errorf("round %d of the fetch_error: udm-1 read %v, udm-2 read %v, want true and false",
+			failedRound, read[[2]any{"free5gc-udm-1", failedRound}], read[[2]any{"free5gc-udm-2", failedRound}])
 	}
 }
 
@@ -545,7 +614,7 @@ func TestScaleOutOneAtATimeMostOverloadedFirst(t *testing.T) {
 	}
 	// New pods start with the initial values, not with whatever they booted with.
 	for name, p := range w.pods {
-		if procs, _, _ := w.nfs[name].get(); p.NF == "UDM" && procs != 32 {
+		if procs, _, _ := w.nfs[name].get(); p.NF == "UDM" && procs != int(w.cfg.Proc.Initial.Get("UDM")) {
 			t.Errorf("%s runs with %d", name, procs)
 		}
 	}
@@ -768,8 +837,8 @@ func TestConfigErrors(t *testing.T) {
 		{"windows_over: 2", "window_over: 2", "window_over"},
 		{"max: 8 ", "max: 17 ", "http_conn.max"},
 		{"decide_interval_ms: 500", "decide_interval_ms: 450", "multiple"},
-		{"{AMF: 128, UDR: 128, default: 32}", "{AMF: 128, UDR: 48, default: 32}", "not a column"},
-		{"{AMF: 128, UDR: 128, default: 32}", "{AMF: 128, UDRR: 128, default: 32}", "unknown NF"},
+		{"initial: {default: 128}", "initial: {UDR: 48, default: 128}", "not a column"},
+		{"initial: {default: 128}", "initial: {UDRR: 128, default: 128}", "unknown NF"},
 		{"timeout_ms: 80", "timeout_ms: 100", "timeout_ms"},
 		{"mode: act", "mode: on", "mode"},
 		{"{default: 6}", "{UDM: 6}", "no default"},
