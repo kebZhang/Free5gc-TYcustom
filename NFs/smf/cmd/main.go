@@ -23,7 +23,8 @@ import (
 	"github.com/free5gc/smf/pkg/utils"
 	logger_util "github.com/free5gc/util/logger"
 	"github.com/free5gc/util/version"
-	"tycustom.local/autoscaler/agent" // [AS 1216]
+	"tycustom.local/autoscaler/agent"    // [AS 1216]
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 var SMF *service.SmfApp
@@ -74,12 +75,18 @@ func main() {
 
 	// [AS 1216] Autoscaler agent: counters and commands on :7070, kept apart from
 	// the :6060 above. Off switch: agent.Enabled in autoscaler/agent/agent.go.
+	// The controller may push a view before SMF context initialization starts.
+	// Do not advertise readiness until the resources and PFCP are initialized.
+	lb.SetReady(false)
 	agent.Start(agent.Options{
 		NF:              "SMF",
 		InboundRequests: http2.InboundRequests,
 		InboundActive:   http2.InboundActive,
 		GoAway:          http2.GoAway,
 	})
+	// [LB 1219] plan 7.1: warm up the connection to every new instance of the NFs
+	// this one calls, through the very client the UE requests use.
+	lb.SetWarmer(accesslog.Client(), "PCF", "UDM", "CHF", "AMF")
 
 	app := cli.NewApp()
 	app.Name = "smf"

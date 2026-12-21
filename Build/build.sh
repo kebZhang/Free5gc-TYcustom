@@ -5,10 +5,12 @@
 #     builds image  free5gc-custom-v4.2.2:NF1HTTP_alllog_Readframch0_GCon_PFCPlog_1122v1
 #     saves it to   Build/free5gc-custom-v4.2.2-NF1HTTP_alllog_Readframch0_GCon_PFCPlog_1122v1.tar
 #
-# One image, one tar, 14 binaries under /free5gc/:
+# One image, one tar, 15 binaries under /free5gc/:
 #   amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf  (free5gc v4.2.2 code, Go 1.25)
 #   upf                                                       (go-upf 922281ba = v3.4.3, Go 1.21.8)
+#   n2gw                                                      (N2 gateway, NFs/n2gw, Go 1.25)
 # [UPF in image 1122] upf was added; deploy.sh points the UPF at this image too.
+# [LB 1219] n2gw was added; it is only deployed when lb.enabled.
 #
 # The build context is the repo root (the parent of this Build/ folder), because
 # Dockerfile.custom does COPY . . and needs NFs/, xnet/ and pfcp/ under /src.

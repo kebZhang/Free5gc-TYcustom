@@ -18,6 +18,8 @@ import (
 	Nnrf_NFDiscovery "github.com/free5gc/openapi/nrf/NFDiscovery"
 	Nsmf_PDUSession "github.com/free5gc/openapi/smf/PDUSession"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 var n2sminfocon = "N2SmInfo"
@@ -114,6 +116,32 @@ func (s *nsmfService) SelectSmf(
 		}
 	}
 
+	// [LB 1219] plan 7.3, E15 3: one SMF per UE, chosen from the table with the
+	// UE's first PDU session and used for all of them. Complete any missing
+	// downstream bindings before the SMF sees the first request.
+	if ue.LBOn {
+		if ue.LBUdm == "" || ue.LBUdr == "" || ue.LBPcf == "" {
+			return nil, nasMessage.Cause5GMMPayloadWasNotForwarded, fmt.Errorf("UE has no complete LB registration chain")
+		}
+		if ue.LBChf == "" {
+			if instance, ok := lb.Pick("CHF"); ok {
+				ue.LBChf = instance.Addr
+			} else {
+				addr, _, err := s.consumer.discoverLBInstance(ue.ServingAMF().NrfUri,
+					models.NrfNfManagementNfType_CHF, Nnrf_NFDiscovery.SearchNFInstancesRequest{},
+					models.ServiceName_NCHF_CONVERGEDCHARGING)
+				if err != nil {
+					return nil, nasMessage.Cause5GMMPayloadWasNotForwarded, err
+				}
+				ue.LBChf = addr
+			}
+		}
+	}
+	if a := ue.LBPickSMF(); a != "" {
+		smContext.SetSmfUri(lb.APIRoot(a))
+		return smContext, 0, nil
+	}
+
 	param := Nnrf_NFDiscovery.SearchNFInstancesRequest{
 		ServiceNames: []models.ServiceName{models.ServiceName_NSMF_PDUSESSION},
 		Dnn:          &dnn,
@@ -124,6 +152,21 @@ func (s *nsmfService) SelectSmf(
 	}
 	if amf_context.GetSelf().Locality != "" {
 		param.PreferredLocality = &amf_context.GetSelf().Locality
+	}
+
+	// A successful NRF fallback must establish the same per-UE binding as a
+	// table pick. NRF registration alone is insufficient for an SMF: discovery
+	// accepts only one whose LB resource initialization and PFCP are ready.
+	if ue.LBOn {
+		addr, id, err := s.consumer.discoverLBInstance(nrfUri, models.NrfNfManagementNfType_SMF,
+			param, models.ServiceName_NSMF_PDUSESSION)
+		if err != nil {
+			return nil, nasMessage.Cause5GMMPayloadWasNotForwarded, err
+		}
+		ue.LBSmf = addr
+		smContext.SetSmfID(id)
+		smContext.SetSmfUri(lb.APIRoot(addr))
+		return smContext, 0, nil
 	}
 
 	ue.GmmLog.Debugf("Search SMF from NRF[%s]", nrfUri)
@@ -174,6 +217,10 @@ func (s *nsmfService) SendCreateSmContextRequest(ue *amf_context.AmfUe, smContex
 	ctx, _, err := amf_context.GetSelf().GetTokenCtx(models.ServiceName_NSMF_PDUSESSION, models.NrfNfManagementNfType_SMF)
 	if err != nil {
 		return "", nil, nil, err
+	}
+	ctx = ue.LBCtx(ctx, "SMF") // [LB 1219] x-ty-* headers, plan 7.3
+	if ue.LBOn {
+		smContext.SetLBPath(ue.LBPath().For("SMF")) // updates of this session carry it too
 	}
 	postSmContextReponse, localErr := client.SMContextsCollectionApi.
 		PostSmContexts(ctx, &postSmContextsRequest)
@@ -490,6 +537,8 @@ func (s *nsmfService) SendUpdateSmContextRequest(smContext *amf_context.SmContex
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// [LB 1219] An update carries the path of its session's create request (plan D9).
+	ctx = lb.WithPathNs(ctx, smContext.LBPath(), 0)
 	updateSmContextReponse, localErr := client.IndividualSMContextApi.
 		UpdateSmContext(ctx, &updateSmContextRequest)
 	if localErr == nil {
@@ -542,6 +591,7 @@ func (s *nsmfService) SendReleaseSmContextRequest(ue *amf_context.AmfUe, smConte
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "SMF") // [LB 1219] x-ty-* headers, plan 7.3
 	_, localErr := client.IndividualSMContextApi.ReleaseSmContext(
 		ctx, &releaseSmContextRequest)
 

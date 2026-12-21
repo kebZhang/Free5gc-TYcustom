@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -23,6 +24,8 @@ import (
 	smf_errors "github.com/free5gc/smf/pkg/errors"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 func (p *Processor) HandlePDUSessionSMContextCreate(
@@ -35,6 +38,25 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	var response models.PostSmContextsResponse201
 	response.JsonData = new(models.SmfPduSessionSmContextCreatedData)
 	logger.PduSessLog.Infoln("In HandlePDUSessionSMContextCreate")
+
+	// [LB 1219] plan 14.2 S7: with LB on, no session before this SMF uses its
+	// own TEID range and UE IP share. The AMF does not choose an SMF that is not
+	// ready, so this only catches a race.
+	if !smf_context.LBReadyForSessions() {
+		postSmContextsError := models.PostSmContextsError{
+			JsonData: &models.SmContextCreateError{
+				Error: &models.SmfPduSessionExtProblemDetails{
+					Title:  "Service Unavailable",
+					Status: http.StatusServiceUnavailable,
+					Detail: "SMF number not applied yet",
+					Cause:  "INSUFFICIENT_RESOURCES",
+				},
+			},
+		}
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, postSmContextsError.JsonData.Error.Cause)
+		c.JSON(http.StatusServiceUnavailable, postSmContextsError)
+		return
+	}
 
 	// Check has PDU Session Establishment Request
 	m := nas.NewMessage()
@@ -80,6 +102,13 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 	smContext.SmfPduSessionSmContextCreateData = createData
 	smContext.SmStatusNotifyUri = createData.SmContextStatusUri
 
+	// [LB 1219] plan 7.7: the PCF, UDM, UDR and CHF the AMF chose for this UE.
+	lbT0 := time.Now()
+	if in := lb.FromHeader(c.Request.Header); !in.IsZero() {
+		smContext.LBPcf, smContext.LBUdm, smContext.LBUdr, smContext.LBChf = in.PCF, in.UDM, in.UDR, in.CHF
+		c.Set(lb.GinKeyNs, c.GetInt64(lb.GinKeyNs)+lb.Since(lbT0))
+	}
+
 	smContext.SMLock.Lock()
 	needUnlock := true
 	defer func() {
@@ -112,12 +141,16 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		smContext.SNssai.Sst, smContext.SNssai.Sd, smContext.Dnn)
 
 	// Query UDM
-	if problemDetails, err := p.Consumer().SendNFDiscoveryUDM(); err != nil {
-		smContext.Log.Warnf("Send NF Discovery Serving UDM Error[%v]", err)
-	} else if problemDetails != nil {
-		smContext.Log.Warnf("Send NF Discovery Serving UDM Problem[%+v]", problemDetails)
-	} else {
-		smContext.Log.Infoln("Send NF Discovery Serving UDM Successfully")
+	// [LB 1219] plan 7.7: with x-ty-udm this session uses that UDM, not the
+	// global UDMProfile, so the discovery is not needed.
+	if smContext.LBUdm == "" {
+		if problemDetails, err := p.Consumer().SendNFDiscoveryUDM(); err != nil {
+			smContext.Log.Warnf("Send NF Discovery Serving UDM Error[%v]", err)
+		} else if problemDetails != nil {
+			smContext.Log.Warnf("Send NF Discovery Serving UDM Problem[%+v]", problemDetails)
+		} else {
+			smContext.Log.Infoln("Send NF Discovery Serving UDM Successfully")
+		}
 	}
 
 	smPlmnID := createData.Guami.PlmnId
@@ -136,9 +169,11 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
 		smContext.Log.Errorf("Get Token Context Error[%v]", oauthErr)
 		return
 	}
+	// [LB 1219] x-ty-udr on GetSmData and on the Subscribe below, which reuses ctx.
+	ctx = lb.WithPath(ctx, smContext.LBPathFor("UDM"))
 
 	if sessSubData, err := p.Consumer().
-		GetSmData(ctx, smContext.Supi, smDataParams); err != nil {
+		GetSmData(ctx, smContext.LBUdm, smContext.Supi, smDataParams); err != nil {
 		smContext.Log.Errorln("Get SessionManagementSubscriptionData error:", err)
 	} else {
 		if len(sessSubData) > 0 {

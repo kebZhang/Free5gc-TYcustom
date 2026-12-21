@@ -57,15 +57,18 @@ func (k *kube) snapshot(ctx context.Context) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	// [LB 1219] Pods of the gateway too (free5gc-n2gw-*): they are read and get the
+	// instance table. Its Deployment stays out of Replicas, nothing scales it.
+	nfs := agentNFs()
 	for _, p := range pods.Items {
-		i := slices.IndexFunc(nfNames, func(nf string) bool { return strings.HasPrefix(p.Name, deployment(nf)+"-") })
+		i := slices.IndexFunc(nfs, func(nf string) bool { return strings.HasPrefix(p.Name, deployment(nf)+"-") })
 		if i < 0 || p.DeletionTimestamp != nil {
 			continue
 		}
 		ready := p.Status.Phase == corev1.PodRunning && p.Status.PodIP != "" && slices.ContainsFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
 			return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
 		})
-		s.Pods = append(s.Pods, pod{NF: nfNames[i], Name: p.Name, IP: p.Status.PodIP, Ready: ready, Created: p.CreationTimestamp.Time})
+		s.Pods = append(s.Pods, pod{NF: nfs[i], Name: p.Name, IP: p.Status.PodIP, Ready: ready, Created: p.CreationTimestamp.Time})
 	}
 	return s, nil
 }

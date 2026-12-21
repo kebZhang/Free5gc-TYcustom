@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -79,7 +80,7 @@ func (c *controller) serviceWindow(nf string) policy.ServiceWindow {
 // is not scaled anyway.
 func (c *controller) tuned() bool {
 	for _, in := range c.instances {
-		if in.seen != c.n || in.leaving {
+		if in.seen != c.n || in.leaving || !tunable(in.NF) { // [LB 1219] the gateway is never tuned
 			continue
 		}
 		if !in.proc.Settled(c.cfg.Proc) {
@@ -124,7 +125,14 @@ func (c *controller) decideScaleIn(ctx context.Context) bool {
 	for _, nf := range nfNames {
 		svc, s, list := c.services[nf], c.serviceWindow(nf), c.of(nf)
 		if len(list) >= 2 && list[len(list)-1].ngap > 0 {
-			s.Complete = false // an AMF with gNBs attached must stay
+			// An AMF with gNBs attached must stay. [LB 1219] With the N2 gateway
+			// every AMF holds its association to it (ngap_conns counts it), so no
+			// AMF is ever removed: exactly plan E16, AMF is not scaled in in this
+			// version. To scale AMFs in later, skip this with LB on (plan 10.4).
+			s.Complete = false
+		}
+		if c.draining(nf) {
+			s.Complete = false // [LB 1219] one drain per NF at a time (plan 10.4)
 		}
 		sinceScaleOut := 24 * time.Hour
 		if !svc.lastScaleOut.IsZero() {
@@ -150,10 +158,21 @@ func (c *controller) decideScaleOut(ctx context.Context) {
 	var services []policy.ServiceWindow
 	for _, nf := range nfNames {
 		if len(c.of(nf)) > 0 {
-			services = append(services, c.serviceWindow(nf))
+			s := c.serviceWindow(nf)
+			// [LB 1219] An NF with a pod being drained is not judged: its
+			// replicas would change twice at once. The other NFs are.
+			s.Complete = s.Complete && !c.draining(nf)
+			services = append(services, s)
 		}
 	}
-	v := policy.DecideScaleOut(c.lastEvents(c.cfg.Instance.ScaleOut.Windows), c.tuned(), free, services, c.cfg.Instance)
+	cfg := c.cfg.Instance
+	if c.smfIndexesUsedUp() {
+		// [LB 1219] No index left for another SMF (plan 14.3): to the rule the SMF
+		// is not allowed, so it goes on to the next NF, or alerts.
+		cfg.Allow = maps.Clone(cfg.Allow)
+		cfg.Allow["SMF"] = false
+	}
+	v := policy.DecideScaleOut(c.lastEvents(c.cfg.Instance.ScaleOut.Windows), c.tuned(), free, services, cfg)
 	switch v.Action {
 	case policy.Alert:
 		if c.now().Sub(c.lastAlert) >= time.Second { // not ten times a second
@@ -212,7 +231,7 @@ func (c *controller) startScaleOut(ctx context.Context, v policy.Verdict) {
 	for name := range c.instances {
 		c.op.before[name] = true
 	}
-	go c.execute(ctx, d, func(ctx context.Context) error { return c.cluster.scale(ctx, d.NF, d.To) })
+	go c.execute(ctx, d, func(ctx context.Context) error { return c.cluster.scale(ctx, d.NF, d.To) }, c.opDone)
 }
 
 func (c *controller) startScaleIn(ctx context.Context, victim *instance, reason string) {
@@ -224,19 +243,25 @@ func (c *controller) startScaleIn(ctx context.Context, victim *instance, reason 
 		return
 	}
 	victim.leaving = true
+	if c.cfg.LB.Enabled {
+		c.startDrain(ctx, victim, d) // [LB 1219] retiring first, deleted later (plan 10.4)
+		return
+	}
 	c.op = &scaleOp{nf: victim.NF, to: d.To, victim: victim.Name, began: c.now()}
 	url, boot := c.agentURL(victim.pod), victim.boot
-	go c.execute(ctx, d, func(ctx context.Context) error { return c.removeInstance(ctx, url, boot, d.NF, d.Pod, d.To) })
+	go c.execute(ctx, d, func(ctx context.Context) error { return c.removeInstance(ctx, url, boot, d.NF, d.Pod, d.To) }, c.opDone)
 }
 
-func (c *controller) execute(ctx context.Context, d decision, do func(context.Context) error) {
+// execute carries out one instance change in the background, logs it and
+// reports the result on done: c.opDone, or [LB 1219] the channel of a drain.
+func (c *controller) execute(ctx context.Context, d decision, do func(context.Context) error, done chan<- error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	d.TSend = stamp(c.now())
 	err := do(ctx)
 	d.TReply, d.Result = stamp(c.now()), result(err)
 	c.decisions.write(d)
-	c.opDone <- err
+	done <- err
 }
 
 // removeInstance makes podName the pod that goes and lowers the replicas. The pod
@@ -244,10 +269,23 @@ func (c *controller) execute(ctx context.Context, d decision, do func(context.Co
 // beforehand: an NRF that thinks it is being restarted drops the registrations of
 // the whole core when it stops.
 func (c *controller) removeInstance(ctx context.Context, url, boot, nf, podName string, replicas int) error {
+	if err := c.announceRemoval(ctx, url, boot, podName); err != nil {
+		return err
+	}
+	return c.dropPod(ctx, nf, podName, replicas)
+}
+
+// announceRemoval and dropPod are the two halves of removeInstance; with LB a
+// drain runs them drain_timeout_s apart (plan 10.4). [LB 1219]
+func (c *controller) announceRemoval(ctx context.Context, url, boot, podName string) error {
 	yes := true
 	if _, err := c.agents.command(ctx, url, agentCommand{DecisionID: c.nextID(), BootID: boot, Retiring: &yes}); err != nil {
 		return fmt.Errorf("announcing the removal to %s: %w", podName, err)
 	}
+	return nil
+}
+
+func (c *controller) dropPod(ctx context.Context, nf, podName string, replicas int) error {
 	if err := c.cluster.deleteFirst(ctx, podName); err != nil {
 		return err
 	}

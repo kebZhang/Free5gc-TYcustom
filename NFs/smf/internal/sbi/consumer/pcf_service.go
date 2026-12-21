@@ -18,6 +18,8 @@ import (
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/util/flowdesc"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type npcfService struct {
@@ -64,6 +66,9 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
 			client = s.getSMPolicyControlClient(service.ApiPrefix)
 		}
 	}
+	if smContext.LBPcf != "" {
+		client = s.getSMPolicyControlClient(lb.APIRoot(smContext.LBPcf)) // [LB 1219] plan 7.7: the PCF of the chain
+	}
 
 	if client == nil {
 		return "", nil, errors.Errorf("smContext not selected PCF")
@@ -98,6 +103,7 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
 	if err != nil {
 		return "", nil, err
 	}
+	ctx = lb.WithPath(ctx, smContext.LBPathFor("PCF")) // [LB 1219] x-ty-udr, after GetTokenCtx
 
 	var smPolicyID string
 	var smPolicyDecision *models.SmPolicyDecision
@@ -203,6 +209,7 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 	if err != nil {
 		return nil, err
 	}
+	ctx = lb.WithPath(ctx, smContext.LBPathFor("PCF")) // [LB 1219] x-ty-udr, after GetTokenCtx
 
 	var client *SMPolicyControl.APIClient
 
@@ -211,6 +218,9 @@ func (s *npcfService) SendSMPolicyAssociationUpdateByUERequestModification(
 		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
 			client = s.getSMPolicyControlClient(service.ApiPrefix)
 		}
+	}
+	if smContext.LBPcf != "" {
+		client = s.getSMPolicyControlClient(lb.APIRoot(smContext.LBPcf)) // [LB 1219] plan 7.7: the PCF of the chain
 	}
 
 	var smPolicyDecision *models.SmPolicyDecision
@@ -435,6 +445,9 @@ func (s *npcfService) SendSMPolicyAssociationTermination(smContext *smf_context.
 			client = s.getSMPolicyControlClient(service.ApiPrefix)
 		}
 	}
+	if smContext.LBPcf != "" {
+		client = s.getSMPolicyControlClient(lb.APIRoot(smContext.LBPcf)) // [LB 1219] plan 7.7: the PCF of the chain
+	}
 
 	if client == nil {
 		return errors.Errorf("smContext not selected PCF")
@@ -445,6 +458,7 @@ func (s *npcfService) SendSMPolicyAssociationTermination(smContext *smf_context.
 	if err != nil {
 		return err
 	}
+	ctx = lb.WithPath(ctx, smContext.LBPathFor("PCF")) // [LB 1219] x-ty-udr, after GetTokenCtx
 
 	request := &SMPolicyControl.DeleteSMPolicyRequest{
 		SmPolicyId:         &smContext.SMPolicyID,

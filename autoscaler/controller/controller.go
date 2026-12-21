@@ -57,6 +57,7 @@ type controller struct {
 	resetReply chan resetReport
 
 	gc gcState // [GCT 1218] gctuner.go
+	lb lbState // [LB 1219] lb.go
 }
 
 // instance is everything remembered about one NF process: the "one controller
@@ -83,6 +84,12 @@ type instance struct {
 	heapMax    uint64        // largest heapLive since the last allocation
 	cmdRound   int64         // round of the last command sent to it
 	gcOffSent  bool          // "switch the tuner off" already sent to this process
+
+	// [LB 1219] for the instance table (lb.go)
+	lbOK    bool  // the newest reading succeeded
+	fails   int   // readings failed in a row
+	lbReady *bool // lb_ready of the newest reading; nil from an agent built before 12-19
+	lbIndex *int  // lb_index of the newest reading (SMF)
 }
 
 // window is what one instance did between two readings.
@@ -103,6 +110,7 @@ func newController(cfg *config, table *policy.Table, cl cluster, decisions, samp
 		instances: map[string]*instance{}, services: map[string]*service{},
 		gc: gcState{pending: map[string]pendingGC{}},
 	}
+	c.lb.smfIndex, c.lb.noIndex, c.lb.drains = map[string]int{}, map[string]bool{}, map[string]*drain{} // [LB 1219]
 	c.agentURL = func(p pod) string { return fmt.Sprintf("http://%s:%d", p.IP, cfg.Sampling.AgentPort) }
 	for _, nf := range nfNames {
 		c.services[nf] = &service{}
@@ -203,17 +211,24 @@ func (c *controller) round(ctx context.Context) {
 		if a := <-answers; a.err == nil {
 			c.onMetrics(ctx, c.instances[a.name], a.m, a.f)
 		} else {
-			c.logFetchError(c.instances[a.name], a.f, a.err)
+			in := c.instances[a.name]
+			in.lbOK, in.fails = false, in.fails+1 // [LB 1219] for "ready" and "down" in the table
+			c.logFetchError(in, a.f, a.err)
 		}
 	}
+	c.assignSMFIndexes() // [LB 1219] once all answers of the round are in: see there
 
 	if free, ok := c.cpu.free(); ok {
 		c.cpuFree = keepLast(append(c.cpuFree, free), c.cfg.Instance.ScaleOut.Windows)
 	}
-	if !c.resetting && !c.gc.resetting {
+	c.followDrains(ctx) // [LB 1219] scale-ins with LB, outside the one-at-a-time coordinator
+	// [LB 1219] Mode off (only with lb.enabled) decides nothing: no command, no
+	// instance change, no gctuner.
+	if !c.resetting && !c.gc.resetting && !c.pushOnly() {
 		c.decideInstances(ctx)
 		c.decideGC(ctx) // [GCT 1218] last: it waits for rounds in which nothing else was sent
 	}
+	c.pushView(ctx) // [LB 1219] after the decisions: a scale-in of this round is in this push already
 	c.logRound()
 }
 
@@ -235,9 +250,22 @@ func (c *controller) decideRounds() int {
 	return c.cfg.Proc.DecideIntervalMs / c.cfg.Sampling.IntervalMs
 }
 
+// windowsKept is how many windows an instance keeps: enough for the GOMAXPROCS
+// rule, the scale-out rule and [LB 1219] the CPU of one push period.
+func (c *controller) windowsKept() int {
+	n := max(c.decideRounds(), c.cfg.Instance.ScaleOut.Windows)
+	if c.cfg.LB.Enabled {
+		n = max(n, c.pushRounds())
+	}
+	return n
+}
+
 func (c *controller) applySnapshot(s *snapshot) {
 	alive := map[string]bool{}
 	for _, p := range s.Pods {
+		if !tunable(p.NF) && !c.cfg.LB.Enabled {
+			continue // [LB 1219] the gateway is read only with LB; without it, all is as before
+		}
 		alive[p.Name] = true
 		if in := c.instances[p.Name]; in != nil {
 			in.pod = p
@@ -251,7 +279,9 @@ func (c *controller) applySnapshot(s *snapshot) {
 		}
 	}
 	for nf, n := range s.Replicas {
-		c.services[nf].observe(n, c.now())
+		if svc := c.services[nf]; svc != nil { // [LB 1219] only the NFs that are scaled have one
+			svc.observe(n, c.now())
+		}
 	}
 }
 
@@ -270,17 +300,21 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	for host, p := range m.HTTP {
 		in.conns[host] = p.Conns
 	}
+	// [LB 1219] The gateway, and every instance in mode off, only gets read.
+	commands := tunable(in.NF) && !c.pushOnly()
 	if in.boot != m.BootID { // first contact, or the process restarted
 		*in = instance{pod: in.pod, boot: m.BootID, prev: m, procs: in.procs, ngap: in.ngap, conns: in.conns, peers: map[string]*policy.PeerState{}}
 		in.takeGC(m)
+		in.takeLB(m) // [LB 1219]
 		// An id of 0 means nobody has configured this process yet. Otherwise only
 		// the controller restarted, and what was tuned stays.
-		if m.LastDecision.ID == 0 && !c.resetting {
+		if m.LastDecision.ID == 0 && !c.resetting && commands {
 			c.sendInitial(ctx, in)
 		}
 		return
 	}
 	in.takeGC(m)
+	in.takeLB(m) // [LB 1219]
 	prev := in.prev
 	w := window{
 		dt:       time.Duration(m.UptimeNs - prev.UptimeNs),
@@ -293,7 +327,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	}
 	in.prev, in.seen = m, c.n
 	in.count++
-	in.windows = keepLast(append(in.windows, w), max(c.decideRounds(), c.cfg.Instance.ScaleOut.Windows))
+	in.windows = keepLast(append(in.windows, w), c.windowsKept())
 
 	e, pe := m.Event[eventName], prev.Event[eventName]
 	now := &c.events[len(c.events)-1]
@@ -301,7 +335,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	now.LatencyMs += float64(e.LatencyNs-pe.LatencyNs) / 1e6
 
 	peers := map[string]peerLine{}
-	if !c.resetting && !c.gc.resetting {
+	if !c.resetting && !c.gc.resetting && commands {
 		peers = c.tune(ctx, in, m, prev)
 	}
 	c.logInstance(in, m, prev, w, peers, f)
@@ -364,7 +398,8 @@ func (in *instance) schedWait(k int) float64 {
 }
 
 // cpuCores returns how many CPU cores the instance used, mean over the last k
-// windows. No rule uses it yet, it is only logged.
+// windows. No rule uses it yet, it is logged and [LB 1219] is the cpu of the
+// instance table.
 func (in *instance) cpuCores(k int) float64 {
 	return in.perSecond(k, func(w window) float64 { return w.cpuSec })
 }

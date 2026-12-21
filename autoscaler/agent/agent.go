@@ -27,6 +27,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 // Enabled is the compile-time switch of the agent, independent of
@@ -118,6 +120,10 @@ func newBootID() string {
 // Start opens :7070. Call it once, at the start of main().
 func Start(o Options) {
 	opts = o
+	// [LB 1219] lb must not import this package (plan section 17 C2), so it is
+	// told the pod IP and the NF name here.
+	lb.SetSelfIP(PodIP())
+	lb.SetNF(o.NF)
 	if !Enabled {
 		return
 	}
@@ -136,6 +142,7 @@ func handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /agent/v1/metrics", handleMetrics)
 	mux.HandleFunc("POST /agent/v1/config", handleConfig)
+	mux.HandleFunc("POST /agent/v1/lbview", lb.HandleView) // [LB 1219] the instance table, plan 10.3
 	return mux
 }
 
@@ -162,7 +169,12 @@ type metricsReply struct {
 	HeapLiveBytes uint64                 `json:"heap_live_bytes"`      // alive at the end of the last GC [GCT 1218]
 	GCTuner       *gcTunerState          `json:"gctuner"`              // [GCT 1218]; missing in agents built before
 	NGAPConns     *int32                 `json:"ngap_conns,omitempty"` // AMF only
-	Event         map[string]eventTotals `json:"event"`
+	// [LB 1219] plan 10.3. lb_ready: a table has arrived and the NF says it can
+	// take UEs (SMF: index known and PFCP associations up). lb_index: the
+	// index this process works with (SMF), -1 = none.
+	LBReady bool                   `json:"lb_ready"`
+	LBIndex int                    `json:"lb_index"`
+	Event   map[string]eventTotals `json:"event"`
 	// Series is reserved for metrics the agent would have to sample faster than
 	// the controller asks. None needs that today: totals are enough.
 	Series map[string][]float64 `json:"series"`
@@ -191,6 +203,7 @@ func handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		n := (*read)()
 		m.NGAPConns = &n
 	}
+	m.LBReady, m.LBIndex = lb.Ready(), lb.UsedIndex() // [LB 1219]
 	configMu.Lock()
 	m.LastDecision, m.GCTuner = last, gcTunerNow()
 	configMu.Unlock()

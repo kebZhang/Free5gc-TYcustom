@@ -60,6 +60,7 @@ func (s *npcfService) AMPolicyControlCreate(
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "PCF") // [LB 1219] x-ty-* headers, plan 7.3
 
 	policyAssociationRequest := models.PcfAmPolicyControlPolicyAssociationRequest{
 		NotificationUri: amfSelf.GetIPv4Uri() + factory.AmfCallbackResUriPrefix + "/am-policy/",
@@ -142,6 +143,7 @@ func (s *npcfService) AMPolicyControlUpdate(
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "PCF") // [LB 1219] x-ty-* headers, plan 7.3
 
 	var policyUpdateReq Npcf_AMPolicy.ReportObservedEventTriggersForIndividualAMPolicyAssociationRequest
 
@@ -199,6 +201,7 @@ func (s *npcfService) AMPolicyControlDelete(ue *amf_context.AmfUe) (problemDetai
 	if ctxErr != nil {
 		return nil, ctxErr
 	}
+	ctx = ue.LBCtx(ctx, "PCF") // [LB 1219] x-ty-* headers, plan 7.3
 
 	var deleteReq Npcf_AMPolicy.DeleteIndividualAMPolicyAssociationRequest
 	deleteReq.SetPolAssoId(ue.PolicyAssociationId)

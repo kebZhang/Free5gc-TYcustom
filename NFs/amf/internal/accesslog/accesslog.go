@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 // srcNF is the name of the NF this binary runs as (the requester for HTTP logs,
@@ -120,11 +122,16 @@ const (
 	// what 704 covers with any usable margin. 768 is the next Go size class and
 	// restores ~77 B of headroom.
 	//
+	// [LB 1219] lb_hdr (up to four "x=ip:port" pairs, ~115 B with its key) and
+	// lb_inj_ns (~20 B) put the ceiling at ~830 B; 896 is the next Go size
+	// class. Too small a cap costs an allocation plus a full-line copy on the
+	// request path (LineReallocs), plan 16.0 / section 17 C7.
+	//
 	// Do not inflate this "to be safe": a bigger capHint costs nothing per line
 	// in steady state (getLine just reslices a pooled buffer) but linePool is
 	// shared by every record kind and each queued record holds its own buffer, so
 	// the burst-memory ceiling is queueCapacity * capHint.
-	httpLineCap = 768
+	httpLineCap = 896 // [LB 1219] was 768
 
 	envHTTPPath   = "HTTP_LOG_PATH"
 	envDBPath     = "DB_LOG_PATH"
@@ -193,6 +200,7 @@ func Init() {
 		go writerLoop()
 		go wCollectorLoop()
 		go rCollectorLoop()
+		startGWLog() // [LB 1219] AMF_gw_log, gwlog.go
 	})
 }
 
@@ -728,6 +736,7 @@ func appendKVTime(b []byte, key string, t time.Time, first bool) []byte {
 func LogHTTP(dstNF, method, uri, ueID, connID string, connSlot int, connReused bool,
 	streamID uint32, retryCount int,
 	reqTime, headerMuStart, headerMuAcq, headerMuRel, wroteTime, gotFirstByte, respTime time.Time,
+	lbPath lb.Path, lbInjNs int64, // [LB 1219] plan 16.5 L1/L2
 ) {
 	if !Enabled {
 		return
@@ -755,6 +764,15 @@ func LogHTTP(dstNF, method, uri, ueID, connID string, connSlot int, connReused b
 	b = appendKVTime(b, "got_first_byte", gotFirstByte, false)
 	b = appendKVTime(b, "resp_time", respTime, false)
 	b = appendDurUs(b, "latency_us", respTime.Sub(reqTime))
+	// [LB 1219] Appended last so every existing key keeps its position.
+	// lb_hdr: the x-ty-* values this request carried ("" = none); lb_inj_ns:
+	// the AMF's pick time not reported yet + WithPath + Inject, all before
+	// req_time, so latency_us does not hold them (plan 16.5 L1).
+	b = appendKey(b, "lb_hdr", false)
+	b = append(b, '"')
+	b = lbPath.AppendLog(b)
+	b = append(b, '"')
+	b = appendKVInt(b, "lb_inj_ns", int(lbInjNs), false)
 	b = append(b, '}')
 	// Compare against the constant, not against the buffer's starting capacity:
 	// linePool is shared with the other record kinds (AMF's LogWorker asks for
@@ -799,6 +817,7 @@ func LogHTTP(dstNF, method, uri, ueID, connID string, connSlot int, connReused b
 //   - respTime:  when the response was sent back
 func LogHTTPInbound(method, uri, ueID, connID string, srvReqID uint64, streamID uint32,
 	handlerGo, reqTime, respTime, recvWholeReq time.Time, reqHadBody bool,
+	lbNs int64, // [LB 1219] plan 16.5 L3: reading x-ty-* and storing the chain
 ) {
 	if !Enabled {
 		return
@@ -824,6 +843,7 @@ func LogHTTPInbound(method, uri, ueID, connID string, srvReqID uint64, streamID 
 	b = appendKVTime(b, "recvwholereq", recvWholeReq, false)
 	b = appendKVBool(b, "req_had_body", reqHadBody, false)
 	b = appendDurUs(b, "latency_us", respTime.Sub(reqTime))
+	b = appendKVInt(b, "lb_ns", int(lbNs), false) // [LB 1219] 0: no LB step ran
 	b = append(b, '}')
 	*bp = b
 	enqueue(kindHTTP, bp)
@@ -866,7 +886,9 @@ func LogDB(mongo, resource, operation, ueID string, reqTime, respTime time.Time)
 //   - nasType:   NAS message type name (e.g. "RegistrationRequest")
 //   - ueID:      UE id involved (may be "")
 //   - sctpTime:  SCTP read time (UL) or SCTP write time (DL)
-func LogNGAP(direction, nasType, ueID string, sctpTime time.Time) {
+func LogNGAP(direction, nasType, ueID string, sctpTime time.Time,
+	gnb uint32, amfUeID, ranUeID int64, // [LB 1219] plan 16.4: to match N2GW_log lines to this UE
+) {
 	if !Enabled {
 		return
 	}
@@ -878,6 +900,10 @@ func LogNGAP(direction, nasType, ueID string, sctpTime time.Time) {
 	b = appendKV(b, "nas_type", nasType, false)
 	b = appendKV(b, "ue_id", ueID, false)
 	b = appendKVTime(b, "sctp_time", sctpTime, false)
+	// [LB 1219] gnb: the gateway's gNB number, 0 = gNB connected directly.
+	b = appendKVInt(b, "gnb", int(gnb), false)
+	b = appendKVInt(b, "amf_ue_id", int(amfUeID), false)
+	b = appendKVInt(b, "ran_ue_id", int(ranUeID), false)
 	b = append(b, '}')
 	*bp = b
 	enqueue(kindNGAP, bp)

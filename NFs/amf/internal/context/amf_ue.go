@@ -216,6 +216,14 @@ type AmfUe struct {
 	// per-association in dGNB mode), so no lock is needed. May be nil, and every
 	// msgtrace method is nil-safe.
 	WorkerTrace *msgtrace.Trace
+
+	// [LB 1219] The UE's instance chain, plan 7.3 / D8 / D10. LBOn is decided when
+	// the context is created and never changes (R4): a UE that started without LB
+	// keeps its NRF-chosen instances. The LB* fields are "ip:port", "" = not chosen
+	// (NRF fallback for that NF, E18). They go away with the context. See lb.go.
+	LBOn                                      bool
+	LBAusf, LBUdm, LBUdr, LBPcf, LBChf, LBSmf string
+	lbPendingNs                               int64 // pick time not yet reported in an lb_inj_ns (atomic)
 }
 
 type AmfUeEventSubscription struct {

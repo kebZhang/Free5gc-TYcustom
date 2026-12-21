@@ -199,7 +199,11 @@ func logUplinkNAS(ranUe *amf_context.RanUe, msg *nas.Message, tr *msgtrace.Trace
 		}
 	}
 
-	accesslog.LogNGAP("UL", nasType, ueID, t)
+	var gnb uint32 // [LB 1219] plan 16.4
+	if ranUe.Ran != nil {
+		gnb = ranUe.Ran.GnbID
+	}
+	accesslog.LogNGAP("UL", nasType, ueID, t, gnb, ranUe.AmfUeNgapId, ranUe.RanUeNgapId)
 
 	// AMF_worker_log: fill in the ue_id / nas_type of the worker trace started
 	// for this message (they are only known now, after NAS decode), then bind the

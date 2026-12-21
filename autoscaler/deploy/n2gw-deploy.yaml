@@ -1,0 +1,53 @@
+# [LB 1219] N2 gateway (modify_plan/LB_plan_1219.md sections 5 and 12).
+# apply_config.sh fills in __NAMESPACE__ and __IMAGE__ (the image the AMF runs:
+# the gateway is the n2gw binary of the same free5gc-custom image) and applies
+# this file only when lb.enabled is true in autoscaler.yaml; with false it deletes
+# both objects. Do not kubectl apply this file directly.
+#
+# The Deployment must be called free5gc-n2gw: the controller finds the gateway's
+# pod by that prefix, reads its agent and pushes the instance table to it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: free5gc-n2gw
+  namespace: __NAMESPACE__
+  labels:
+    app: free5gc-n2gw
+spec:
+  replicas: 1                # one gateway, no high availability in this version (plan R5)
+  strategy:
+    type: Recreate           # never two gateways numbering gNBs and AMFs at once
+  selector:
+    matchLabels:
+      app: free5gc-n2gw
+  template:
+    metadata:
+      labels:
+        app: free5gc-n2gw
+    spec:
+      containers:
+        - name: n2gw
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["/free5gc/n2gw"]
+          env:
+            - {name: N2GW_LISTEN, value: "0.0.0.0:38412"}
+            - {name: N2GW_LOG_PATH, value: /tmp/N2GW_log.txt}
+          ports:
+            - {name: ngap, containerPort: 38412, protocol: SCTP}
+            - {name: agent, containerPort: 7070, protocol: TCP}
+          # No CPU limit on purpose (plan 5.6 P7): CFS throttling stalls a process
+          # for up to 100 ms at a time, on the path of every NGAP message.
+          resources:
+            requests: {cpu: "2", memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: free5gc-n2gw
+  namespace: __NAMESPACE__
+spec:
+  selector:
+    app: free5gc-n2gw
+  ports:
+    - {name: ngap, port: 38412, targetPort: 38412, protocol: SCTP}

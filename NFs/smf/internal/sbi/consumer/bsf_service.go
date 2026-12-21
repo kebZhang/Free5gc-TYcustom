@@ -156,6 +156,9 @@ func (s *nbsfService) QueryPCFBinding(smContext *smf_context.SMContext) (*models
 
 // PCFSelectionWithBSF performs PCF selection using BSF binding discovery first
 func (s *nbsfService) PCFSelectionWithBSF(smContext *smf_context.SMContext) error {
+	if smContext.LBPcf != "" {
+		return nil // [LB 1219] plan 7.7: the AMF chose the PCF (x-ty-pcf)
+	}
 	// First, try to discover existing PCF binding via BSF
 	pcfBinding, err := s.QueryPCFBinding(smContext)
 	if err != nil {

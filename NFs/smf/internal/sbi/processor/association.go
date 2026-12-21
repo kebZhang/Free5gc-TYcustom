@@ -69,7 +69,7 @@ func ensureSetupPfcpAssociation(parentContext context.Context, upf *smf_context.
 		if err == nil {
 			// success
 			// assign UPF an AssociationContext, with SMF PFCP Context as parent
-			upf.AssociationContext, upf.CancelAssociation = context.WithCancel(parentContext)
+			upf.StartPFCPAssociation(parentContext)
 			return
 		}
 		logger.MainLog.Warnf("Failed to setup an association with UPF[%s], error:%+v", upfStr, err)
@@ -150,7 +150,7 @@ func doPfcpHeartbeat(upf *smf_context.UPF, upfStr string) error {
 
 	resMsg, err := message.SendPfcpHeartbeatRequest(upf)
 	if err != nil {
-		upf.CancelAssociation()
+		upf.StopPFCPAssociation()
 		upf.RecoveryTimeStamp = time.Time{}
 		return fmt.Errorf("SendPfcpHeartbeatRequest error: %w", err)
 	}
@@ -167,7 +167,7 @@ func doPfcpHeartbeat(upf *smf_context.UPF, upfStr string) error {
 		upf.RecoveryTimeStamp = rsp.RecoveryTimeStamp.RecoveryTimeStamp
 	} else if upf.RecoveryTimeStamp.Before(rsp.RecoveryTimeStamp.RecoveryTimeStamp) {
 		// received a newer recovery timestamp
-		upf.CancelAssociation()
+		upf.StopPFCPAssociation()
 		upf.RecoveryTimeStamp = time.Time{}
 		return fmt.Errorf("received PFCP Heartbeat Response RecoveryTimeStamp has been updated")
 	}

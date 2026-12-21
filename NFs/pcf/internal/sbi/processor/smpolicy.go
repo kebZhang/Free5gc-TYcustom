@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -19,6 +20,8 @@ import (
 	"github.com/free5gc/util/flowdesc"
 	"github.com/free5gc/util/metrics/sbi"
 	"github.com/free5gc/pcf/internal/dbtrace"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 const (
@@ -58,6 +61,13 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
+	}
+	// [LB 1219] plan 7.6: x-ty-udr from the SMF.
+	lbT0 := time.Now()
+	if lbUdr := lb.FromHeader(c.Request.Header).UDR; lbUdr != "" {
+		lbNs := lb.Since(lbT0)
+		p.lbSetUdr(ue, lbUdr, &lbNs)
+		c.Set(lb.GinKeyNs, c.GetInt64(lb.GinKeyNs)+lbNs)
 	}
 	udrUri := p.getUdrUri(ue)
 	if udrUri == "" {

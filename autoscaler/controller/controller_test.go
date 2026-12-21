@@ -911,7 +911,7 @@ func TestConfigErrors(t *testing.T) {
 		{"timeout_ms: 80", "timeout_ms: 100", "timeout_ms"},
 		{"mode: act", "mode: on", "mode"},
 		{"{default: 6}", "{UDM: 6}", "no default"},
-		{"reserve_ratio: 0.5", "reserve_ratio: 0.7", "reserve_ratio"}, // [GCT 1218]
+		{"reserve_ratio: 0.35", "reserve_ratio: 0.7", "reserve_ratio"}, // [GCT 1218]
 		{"min_gogc: 50", "min_gogc: 600", "min_gogc"},
 		{"", "", ""},
 	} {
@@ -958,7 +958,7 @@ func TestGCTunerFirstRoundAllocates(t *testing.T) {
 	heaps := map[*fakeNF]uint64{w.add("AMF", 128).withGC(1024, ""): 1024, w.add("UDM", 128).withGC(128, ""): 128, w.add("UDR", 128).withGC(64, ""): 64}
 	w.rounds(1)
 	total := w.cfg.GCTuner.Total(w.c.gc.memTotal)
-	if want := uint64(float64(w.c.gc.memTotal) * 0.2); total < want-1 || total > want+1 {
+	if want := uint64(float64(w.c.gc.memTotal) * 0.35); total < want-1 || total > want+1 {
 		t.Fatalf("total %d, want %d", total, want)
 	}
 	for f, heap := range heaps {

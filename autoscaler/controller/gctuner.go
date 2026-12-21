@@ -140,11 +140,12 @@ func (c *controller) decideGC(ctx context.Context) {
 }
 
 // gcInstances are the instances gctuner looks at: ready, not being removed, read
-// at least once. Sorted by name, for a stable log.
+// at least once, [LB 1219] not the gateway (never commanded). Sorted by name,
+// for a stable log.
 func (c *controller) gcInstances() []*instance {
 	var list []*instance
 	for _, in := range c.instances {
-		if in.Ready && !in.leaving && in.read {
+		if in.Ready && !in.leaving && in.read && tunable(in.NF) {
 			list = append(list, in)
 		}
 	}

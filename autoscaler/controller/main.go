@@ -66,8 +66,12 @@ func main() {
 	mux.HandleFunc("POST /gctuner/reset", c.serveGCReset) // [GCT 1218] ~/force_gctuner_gc_1218.sh
 	go func() { log.Fatal(http.ListenAndServe(*listen, mux)) }()
 
-	log.Printf("started: mode=%s, window %d ms, gctuner=%v (node memory %d MiB, NF budgets %d MiB), logs in %s",
-		cfg.Mode, cfg.Sampling.IntervalMs, cfg.GCTuner.Enabled, memTotal>>20, cfg.GCTuner.Total(memTotal)>>20, cfg.Log.Dir)
+	log.Printf("started: mode=%s, window %d ms, gctuner=%v (node memory %d MiB, NF budgets %d MiB), lb=%v, logs in %s",
+		cfg.Mode, cfg.Sampling.IntervalMs, cfg.GCTuner.Enabled, memTotal>>20, cfg.GCTuner.Total(memTotal)>>20, cfg.LB.Enabled, cfg.Log.Dir)
+	if cfg.LB.Enabled { // [LB 1219]
+		log.Printf("lb: instance table every %d ms to every NF and the gateway; scale-in deletes a pod %gs after marking it retiring",
+			cfg.LB.PushIntervalMs, cfg.LB.DrainTimeoutS)
+	}
 	c.run(ctx)
 	decisions.flush()
 	samples.flush()

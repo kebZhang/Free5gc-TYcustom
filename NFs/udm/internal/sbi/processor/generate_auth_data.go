@@ -21,6 +21,8 @@ import (
 	"github.com/free5gc/util/metrics/sbi"
 	"github.com/free5gc/util/milenage"
 	"github.com/free5gc/util/ueauth"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 const (
@@ -137,6 +139,11 @@ func (p *Processor) GenerateAuthDataProcedure(
 	}
 
 	logger.UeauLog.Tracef("supi conversion => [%s]", supi)
+	// [LB 1219] plan 7.5: the path holds a SUCI here, so the middleware could not
+	// take x-ty-udr; do it now that the SUPI is known.
+	if ns := p.Context().LBSetUdr(c.Request.Header, supi); ns > 0 {
+		c.Set(lb.GinKeyNs, c.GetInt64(lb.GinKeyNs)+ns)
+	}
 
 	client, err := p.Consumer().CreateUDMClientToUDR(supi)
 	if err != nil {

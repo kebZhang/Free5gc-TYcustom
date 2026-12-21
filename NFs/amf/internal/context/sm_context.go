@@ -5,6 +5,8 @@ import (
 
 	"github.com/free5gc/nas/nasMessage"
 	"github.com/free5gc/openapi/models"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type SmContext struct {
@@ -29,6 +31,24 @@ type SmContext struct {
 	// for duplicate pdu session id handling
 	ulNASTransport *nasMessage.ULNASTransport
 	duplicated     bool
+
+	// [LB 1219] the path sent with the create request; updates of this session
+	// carry it too (plan D9: every UE-related request), see LBPath.
+	lbPath lb.Path
+}
+
+// LBPath returns the x-ty-* path of this session. [LB 1219]
+func (c *SmContext) LBPath() lb.Path {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lbPath
+}
+
+// SetLBPath records the path the create request carried. [LB 1219]
+func (c *SmContext) SetLBPath(p lb.Path) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lbPath = p
 }
 
 func NewSmContext(pduSessionID int32) *SmContext {

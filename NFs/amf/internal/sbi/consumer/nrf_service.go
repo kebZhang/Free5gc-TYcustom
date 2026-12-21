@@ -18,6 +18,8 @@ import (
 	Nnrf_NFDiscovery "github.com/free5gc/openapi/nrf/NFDiscovery"
 	Nnrf_NFManagement "github.com/free5gc/openapi/nrf/NFManagement"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type nnrfService struct {
@@ -97,6 +99,17 @@ func (s *nnrfService) SendSearchNFInstances(nrfUri string, targetNfType, request
 		return cached, nil
 	}
 
+	result, err := s.searchNFInstances(nrfUri, param)
+	if result != nil {
+		disccache.Put(cacheKey, result)
+	}
+	return result, err
+}
+
+// searchNFInstances performs a fresh discovery. LB fallback uses this when its
+// table has no usable instance, so a stale discovery cache cannot become a
+// long-lived UE binding after scale-in or a pod restart.
+func (s *nnrfService) searchNFInstances(nrfUri string, param *Nnrf_NFDiscovery.SearchNFInstancesRequest) (*models.SearchResult, error) {
 	client := s.getNFDiscClient(nrfUri)
 	if client == nil {
 		return nil, openapi.ReportError("nrf not found")
@@ -113,7 +126,6 @@ func (s *nnrfService) SendSearchNFInstances(nrfUri string, targetNfType, request
 	}
 	if res != nil {
 		result = &res.SearchResult
-		disccache.Put(cacheKey, result)
 	}
 	return result, err
 }
@@ -122,6 +134,16 @@ func (s *nnrfService) SearchUdmSdmInstance(
 	ue *amf_context.AmfUe, nrfUri string, targetNfType, requestNfType models.NrfNfManagementNfType,
 	param *Nnrf_NFDiscovery.SearchNFInstancesRequest,
 ) error {
+	if ue.LBOn && (ue.LBUdm == "" || ue.LBUdr == "") {
+		if err := s.SelectLBChain(ue); err != nil {
+			return err
+		}
+	}
+	// [LB 1219] plan 7.3: the UDM of the chain, without asking the NRF.
+	if ue.LBUdm != "" {
+		ue.NudmSDMUri = lb.APIRoot(ue.LBUdm)
+		return nil
+	}
 	resp, localErr := s.SendSearchNFInstances(nrfUri, targetNfType, requestNfType, param)
 	if localErr != nil {
 		return localErr
@@ -150,6 +172,12 @@ func (s *nnrfService) SearchNssfNSSelectionInstance(
 	ue *amf_context.AmfUe, nrfUri string, targetNfType, requestNfType models.NrfNfManagementNfType,
 	param *Nnrf_NFDiscovery.SearchNFInstancesRequest,
 ) error {
+	// [LB 1219] plan 7.3: any NSSF from the table; the send functions choose
+	// again for every request, this only satisfies the callers' "NssfUri set".
+	if a := ue.LBPickNSSF(); a != "" {
+		ue.NssfUri = lb.APIRoot(a)
+		return nil
+	}
 	resp, localErr := s.SendSearchNFInstances(nrfUri, targetNfType, requestNfType, param)
 	if localErr != nil {
 		return localErr

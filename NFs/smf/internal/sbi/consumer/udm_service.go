@@ -16,6 +16,8 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/internal/util"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type nudmService struct {
@@ -83,6 +85,9 @@ func (s *nudmService) UeCmRegistration(smCtx *smf_context.SMContext) (
 
 	uecmUri := util.SearchNFServiceUri(&smfContext.UDMProfile, models.ServiceName_NUDM_UECM,
 		models.NfServiceStatus_REGISTERED)
+	if smCtx.LBUdm != "" {
+		uecmUri = lb.APIRoot(smCtx.LBUdm) // [LB 1219] plan 7.7: the UDM of the chain
+	}
 	if uecmUri == "" {
 		return nil, errors.Errorf("SMF can not select an UDM by NRF: SearchNFServiceUri failed")
 	}
@@ -112,6 +117,7 @@ func (s *nudmService) UeCmRegistration(smCtx *smf_context.SMContext) (
 	if err != nil {
 		return pd, err
 	}
+	ctx = lb.WithPath(ctx, smCtx.LBPathFor("UDM")) // [LB 1219] x-ty-udr, after GetTokenCtx
 
 	request := &UEContextManagement.RegistrationRequest{
 		UeId:            &smCtx.Supi,
@@ -147,6 +153,9 @@ func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.
 
 	uecmUri := util.SearchNFServiceUri(&smfContext.UDMProfile, models.ServiceName_NUDM_UECM,
 		models.NfServiceStatus_REGISTERED)
+	if smCtx.LBUdm != "" {
+		uecmUri = lb.APIRoot(smCtx.LBUdm) // [LB 1219] plan 7.7: the UDM of the chain
+	}
 	if uecmUri == "" {
 		return nil, errors.Errorf("SMF can not select an UDM by NRF: SearchNFServiceUri failed")
 	}
@@ -156,6 +165,7 @@ func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.
 	if err != nil {
 		return pd, err
 	}
+	ctx = lb.WithPath(ctx, smCtx.LBPathFor("UDM")) // [LB 1219] x-ty-udr, after GetTokenCtx
 
 	request := &UEContextManagement.SmfDeregistrationRequest{
 		UeId:         &smCtx.Supi,
@@ -185,7 +195,7 @@ func (s *nudmService) UeCmDeregistration(smCtx *smf_context.SMContext) (*models.
 	}
 }
 
-func (s *nudmService) GetSmData(ctx context.Context, supi string,
+func (s *nudmService) GetSmData(ctx context.Context, udm, supi string, // [LB 1219] udm: "ip:port" of the chain, "" = UDMProfile
 	request *SubscriberDataManagement.GetSmDataRequest) (
 	[]models.SessionManagementSubscriptionData, error,
 ) {
@@ -197,6 +207,9 @@ func (s *nudmService) GetSmData(ctx context.Context, supi string,
 				break
 			}
 		}
+	}
+	if udm != "" {
+		client = s.getSubscribeDataManagementClient(lb.APIRoot(udm)) // [LB 1219] plan 7.7
 	}
 
 	if client == nil {
@@ -225,6 +238,9 @@ func (s *nudmService) Subscribe(ctx context.Context, smCtx *smf_context.SMContex
 				break
 			}
 		}
+	}
+	if smCtx.LBUdm != "" {
+		client = s.getSubscribeDataManagementClient(lb.APIRoot(smCtx.LBUdm)) // [LB 1219] plan 7.7
 	}
 
 	if client == nil {
@@ -274,6 +290,7 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 	if err != nil {
 		return nil, err
 	}
+	ctx = lb.WithPath(ctx, smCtx.LBPathFor("UDM")) // [LB 1219] x-ty-udr, after GetTokenCtx
 
 	if s.consumer.Context().Ues.IsLastPduSession(smCtx.Supi) {
 		var client *SubscriberDataManagement.APIClient
@@ -284,6 +301,9 @@ func (s *nudmService) UnSubscribe(smCtx *smf_context.SMContext) (
 					break
 				}
 			}
+		}
+		if smCtx.LBUdm != "" {
+			client = s.getSubscribeDataManagementClient(lb.APIRoot(smCtx.LBUdm)) // [LB 1219] plan 7.7
 		}
 
 		if client == nil {

@@ -322,8 +322,10 @@ func (a *AmfApp) terminateProcedure() {
 	logger.MainLog.Infof("Send AMF Status Indication to Notify RANs due to AMF terminating")
 	amfSelf := a.Context()
 	unavailableGuamiList := ngap_message.BuildUnavailableGUAMIList(amfSelf.ServedGuamiList)
-	amfSelf.AmfRanPool.Range(func(key, value interface{}) bool {
-		ran := value.(*amf_context.AmfRan)
+	// [LB 1219] Behind the N2 gateway these reach the gateway, which does not
+	// pass them on (all AMFs share the GUAMI, plan 5.4) but stops giving this
+	// AMF new UEs.
+	amfSelf.RangeAmfRan(func(ran *amf_context.AmfRan) bool {
 		ngap_message.SendAMFStatusIndication(ran, unavailableGuamiList)
 		return true
 	})

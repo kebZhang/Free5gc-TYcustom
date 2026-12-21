@@ -13,6 +13,9 @@
 #   off     = not used. No controller runs: the NFs measure nothing for it, nothing
 #             is decided, nothing is logged. What it had changed is set back to
 #             "initial" first, so switch off only without load.
+#             [LB 1219] With lb.enabled: true (end of this file) the controller runs in mode off
+#             too, but only reads the instances, pushes the instance table and gives the SMFs their
+#             indexes: no command, no tuning, no instance change, no gctuner.
 #   observe = measure, decide and log, but change nothing
 #   act     = measure, decide and log, and carry the decisions out (the default)
 mode: act
@@ -48,7 +51,7 @@ instance:                      # plan sections 6.4 and 6.5
      NRF: true, NSSF: true, SMF: true, CHF: true}
   sched_wait_threshold: {default: 6}  # goroutines waiting for a P, mean; per NF e.g. {default: 6, UDM: 5.5}
   cpu_headroom_min: 0.20       # add nothing when less than this share of the machine is idle
-  baseline_ms: {registration: 29.5}   # AMF-side latency at RQ200. Measured WITHOUT the MongoDB ueId index: measure again
+  baseline_ms: {registration: 25.4}   # AMF-side latency at RQ200. Measured WITHOUT the MongoDB ueId index: measure again
   scale_out:
     e2e_factor: 1.5            # slow = mean latency above baseline x this
     windows: 3                 # ... over the last this many windows
@@ -73,7 +76,8 @@ gctuner:
   allocate_interval_s: 60      # allocate the budgets again this often; also on the first round after a start, a reset
                                # or a gctuner reset (~/force_gctuner_gc_1218.sh), and when the set of instances changes
   mem_ratio: 0.7               # share of the node's memory that may be planned at all
-  reserve_ratio: 0.5           # share of the node's memory kept for MongoDB, PacketRusher and the system
+  reserve_ratio: 0.35          # share of the node's memory kept for MongoDB, PacketRusher and the system
+                               # (0.5 until 12-18: then AMF's budget was 25-32x its live heap, below the ~36x it needs to stay at max_gogc)
                                # all NF budgets together = node memory x (mem_ratio - reserve_ratio); each instance gets
                                # a share in proportion to its live heap (largest at the end of a GC since the last allocation)
   max_gogc: 500                # upper limit of the GOGC a tuner may set
@@ -81,3 +85,19 @@ gctuner:
 
 log:
   dir: /local/autoscaler_log   # on the node; autoscaler_decisions.txt and autoscaler_samples.txt
+
+# [LB 1219] plan modify_plan/LB_plan_1219.md, sections 9 and 10. Leaving the whole section out = enabled: false.
+# A key left out takes the value shown here.
+lb:
+  enabled: false               # THE SWITCH of the load balancer (N2 gateway + one NF instance chain per UE), one for
+                               # the controller, every NF and the gateway. true = the controller pushes the instance
+                               # table to every NF and the gateway, gives the SMFs their indexes and scales in in two
+                               # steps (retiring, then deleted); it then runs in mode off too (push only).
+                               # Switch only between two runs, and restart the NFs when you do (plan R14).
+  push_interval_ms: 1000       # push the instance table this often; a multiple of sampling.interval_ms
+  sbi_port: 8000               # SBI port of the NFs: a row's address is pod IP:this
+  ngap_port: 38412             # NGAP (SCTP) port of the AMFs, for the gateway
+  down_after_failures: 3       # an instance whose readings failed this many times in a row is down
+  drain_timeout_s: 5           # scale-in: the pod is deleted this long after the table first marks it retiring
+  smf_max_instances: 4         # SMF indexes 0..this-1, never reused before the next deployment; no SMF is added
+                               # once all are given. Also how many parts each UE IP pool is cut into (plan 14)

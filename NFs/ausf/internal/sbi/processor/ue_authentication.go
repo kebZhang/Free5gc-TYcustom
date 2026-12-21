@@ -28,6 +28,8 @@ import (
 	Nudm_UEAuthentication "github.com/free5gc/openapi/udm/UEAuthentication"
 	"github.com/free5gc/util/metrics/sbi"
 	"github.com/free5gc/util/ueauth"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 func (p *Processor) HandleEapAuthComfirmRequest(c *gin.Context, eapSession models.EapSession, eapSessionId string) {
@@ -67,6 +69,7 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 	}
 
 	ausfCurrentContext := ausf_context.GetAusfUeContext(currentSupi)
+	lbConfirm(c, ausfCurrentContext) // [LB 1219]
 	servingNetworkName := ausfCurrentContext.ServingNetworkName
 
 	if ausfCurrentContext.AuthStatus == models.AusfUeAuthenticationAuthResult_FAILURE {
@@ -136,7 +139,8 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 					models.UdmUeauAuthType_EAP_AKA_PRIME,
 					true,
 					servingNetworkName,
-					udmUrl); sendErr != nil {
+					udmUrl,
+					ausfCurrentContext.LBUdr); sendErr != nil {
 					logger.AuthELog.Infoln(sendErr.Error())
 					problemDetails := models.ProblemDetails{
 						Cause: "UPSTREAM_SERVER_ERROR",
@@ -182,7 +186,7 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 	if !eapOK {
 		logger.AuthELog.Warnf("EAP-AKA' failure: %s", eapErrStr)
 		if sendErr := p.Consumer().SendAuthResultToUDM(currentSupi, models.UdmUeauAuthType_EAP_AKA_PRIME,
-			false, servingNetworkName, ausfCurrentContext.UdmUeauUrl); sendErr != nil {
+			false, servingNetworkName, ausfCurrentContext.UdmUeauUrl, ausfCurrentContext.LBUdr); sendErr != nil {
 			logger.AuthELog.Infoln(sendErr.Error())
 			problemDetails := models.ProblemDetails{
 				Status: http.StatusInternalServerError,
@@ -205,7 +209,7 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 		eapSession.Links["eap-session"] = []models.Link{linksValue}
 	} else if ausfCurrentContext.AuthStatus == models.AusfUeAuthenticationAuthResult_FAILURE {
 		if sendErr := p.Consumer().SendAuthResultToUDM(currentSupi, models.UdmUeauAuthType_EAP_AKA_PRIME, false,
-			servingNetworkName, ausfCurrentContext.UdmUeauUrl); sendErr != nil {
+			servingNetworkName, ausfCurrentContext.UdmUeauUrl, ausfCurrentContext.LBUdr); sendErr != nil {
 			logger.AuthELog.Infoln(sendErr.Error())
 			var problemDetails models.ProblemDetails
 			problemDetails.Status = http.StatusInternalServerError
@@ -278,9 +282,17 @@ func (p *Processor) UeAuthPostRequestProcedure(c *gin.Context, updateAuthenticat
 		lastEapID = ausfCurrentContext.EapID
 	}
 
-	udmUrl := p.Consumer().GetUdmUrl(self.NrfUri)
+	// [LB 1219] plan 7.4: the UDM (and UDR) the AMF chose for this UE. Without
+	// x-ty-udm the NRF chooses as before.
+	lbT0 := time.Now()
+	lbIn := lb.FromHeader(c.Request.Header)
+	udmUrl := lb.APIRoot(lbIn.UDM)
+	addLBNs(c, lbT0)
+	if udmUrl == "" {
+		udmUrl = p.Consumer().GetUdmUrl(self.NrfUri)
+	}
 
-	result, err := p.Consumer().GenerateAuthDataApi(udmUrl, supiOrSuci, authInfoReq)
+	result, err := p.Consumer().GenerateAuthDataApi(udmUrl, supiOrSuci, authInfoReq, lbIn.UDR)
 	if err != nil {
 		if apiErr, ok := err.(openapi.GenericOpenAPIError); ok {
 			if genAuthDataErr, ok2 := apiErr.Model().(Nudm_UEAuthentication.GenerateAuthDataError); ok2 {
@@ -303,6 +315,7 @@ func (p *Processor) UeAuthPostRequestProcedure(c *gin.Context, updateAuthenticat
 	ausfUeContext.ServingNetworkName = snName
 	ausfUeContext.AuthStatus = models.AusfUeAuthenticationAuthResult_ONGOING
 	ausfUeContext.UdmUeauUrl = udmUrl
+	ausfUeContext.LBUdr = lbIn.UDR // [LB 1219] for the confirmation, plan 7.4
 	ausf_context.AddAusfUeContextToPool(ausfUeContext)
 
 	logger.UeAuthLog.Infof("Add SuciSupiPair (%s, %s) to map.\n", supiOrSuci, ueid)
@@ -526,6 +539,7 @@ func (p *Processor) Auth5gAkaComfirmRequestProcedure(c *gin.Context, updateConfi
 	}
 
 	ausfCurrentContext := ausf_context.GetAusfUeContext(currentSupi)
+	lbConfirm(c, ausfCurrentContext) // [LB 1219]
 	servingNetworkName := ausfCurrentContext.ServingNetworkName
 
 	// Compare the received RES* with the stored XRES*
@@ -541,11 +555,11 @@ func (p *Processor) Auth5gAkaComfirmRequestProcedure(c *gin.Context, updateConfi
 		ausfCurrentContext.AuthStatus = models.AusfUeAuthenticationAuthResult_FAILURE
 		confirmDataRsp.AuthResult = models.AusfUeAuthenticationAuthResult_FAILURE
 		p.logConfirmFailureAndInformUDM(ConfirmationDataResponseID, models.AusfUeAuthenticationAuthType__5_G_AKA,
-			servingNetworkName, "5G AKA confirmation failed", ausfCurrentContext.UdmUeauUrl)
+			servingNetworkName, "5G AKA confirmation failed", ausfCurrentContext.UdmUeauUrl, ausfCurrentContext.LBUdr)
 	}
 
 	if sendErr := p.Consumer().SendAuthResultToUDM(currentSupi, models.UdmUeauAuthType__5_G_AKA, success,
-		servingNetworkName, ausfCurrentContext.UdmUeauUrl); sendErr != nil {
+		servingNetworkName, ausfCurrentContext.UdmUeauUrl, ausfCurrentContext.LBUdr); sendErr != nil {
 		logger.Auth5gAkaLog.Infoln(sendErr.Error())
 		problemDetails := models.ProblemDetails{
 			Status: http.StatusInternalServerError,
@@ -864,18 +878,19 @@ func ConstructEapNoTypePkt(code radius.EapCode, pktID uint8) string {
 
 func (p *Processor) logConfirmFailureAndInformUDM(
 	id string, authType models.AusfUeAuthenticationAuthType, servingNetworkName, errStr, udmUrl string,
+	udr string, // [LB 1219]
 ) {
 	udmAuthType := models.UdmUeauAuthType(authType)
 
 	switch authType {
 	case models.AusfUeAuthenticationAuthType__5_G_AKA:
 		logger.Auth5gAkaLog.Infoln(servingNetworkName, errStr)
-		if sendErr := p.Consumer().SendAuthResultToUDM(id, udmAuthType, false, "", udmUrl); sendErr != nil {
+		if sendErr := p.Consumer().SendAuthResultToUDM(id, udmAuthType, false, "", udmUrl, udr); sendErr != nil {
 			logger.Auth5gAkaLog.Infoln(sendErr.Error())
 		}
 	case models.AusfUeAuthenticationAuthType_EAP_AKA_PRIME:
 		logger.AuthELog.Infoln(errStr)
-		if sendErr := p.Consumer().SendAuthResultToUDM(id, udmAuthType, false, "", udmUrl); sendErr != nil {
+		if sendErr := p.Consumer().SendAuthResultToUDM(id, udmAuthType, false, "", udmUrl, udr); sendErr != nil {
 			logger.AuthELog.Infoln(sendErr.Error())
 		}
 	}

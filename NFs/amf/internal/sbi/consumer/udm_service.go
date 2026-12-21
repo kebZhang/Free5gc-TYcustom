@@ -81,6 +81,7 @@ func (s *nudmService) PutUpuAck(ue *amf_context.AmfUe, upuMacIue string) error {
 	if err != nil {
 		return err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	ackInfo := models.AcknowledgeInfo{
 		UpuMacIue: upuMacIue,
@@ -114,6 +115,7 @@ func (s *nudmService) SDMGetAmData(ue *amf_context.AmfUe) (problemDetails *model
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	data, localErr := client.AccessAndMobilitySubscriptionDataRetrievalApi.GetAmData(
 		ctx, &getAmDataParamReq)
@@ -160,6 +162,7 @@ func (s *nudmService) SDMGetSmfSelectData(ue *amf_context.AmfUe) (problemDetails
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	data, localErr := client.SMFSelectionSubscriptionDataRetrievalApi.
 		GetSmfSelData(ctx, &paramReq)
@@ -202,6 +205,7 @@ func (s *nudmService) SDMGetUeContextInSmfData(
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	getUeCtxInSmfDataReq := Nudm_SubscriberDataManagement.GetUeCtxInSmfDataRequest{
 		Supi: &ue.Supi,
@@ -255,6 +259,7 @@ func (s *nudmService) SDMSubscribe(ue *amf_context.AmfUe) (problemDetails *model
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	resSubscription, localErr := client.SubscriptionCreationApi.Subscribe(
 		ctx, &subscribeReq)
@@ -300,6 +305,7 @@ func (s *nudmService) SDMGetSliceSelectionSubscriptionData(
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	nssai, localErr := client.SliceSelectionSubscriptionDataRetrievalApi.
 		GetNSSAI(ctx, &paramReq)
@@ -357,6 +363,7 @@ func (s *nudmService) SDMUnsubscribe(ue *amf_context.AmfUe) (problemDetails *mod
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	unsubscribeReq := Nudm_SubscriberDataManagement.UnsubscribeRequest{
 		UeId:           &ue.Supi,
@@ -401,6 +408,7 @@ func (s *nudmService) UeCmRegistration(
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	switch accessType {
 	case models.AccessType__3_GPP_ACCESS:
@@ -508,6 +516,7 @@ func (s *nudmService) UeCmDeregistration(
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "UDM") // [LB 1219] x-ty-* headers, plan 7.3
 
 	switch accessType {
 	case models.AccessType__3_GPP_ACCESS:

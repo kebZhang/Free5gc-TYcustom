@@ -20,6 +20,8 @@ import (
 	"github.com/free5gc/nssf/pkg/factory"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
+
+	"tycustom.local/autoscaler/agent" // [LB 1219] PodIP
 )
 
 const NRF_PORT = 29510
@@ -77,6 +79,12 @@ func InitNssfContext() {
 	nssfContext.Name = "NSSF"
 	nssfContext.UriScheme = nssfConfig.Configuration.Sbi.Scheme
 	nssfContext.RegisterIPv4 = nssfConfig.Configuration.Sbi.RegisterIPv4
+	// [LB 1219] plan section 8: register this pod's own IP in the NRF, not the
+	// Service name, so every instance is addressable on its own. Not tied to the
+	// LB switch: with one instance per NF it changes nothing.
+	if ip := agent.PodIP(); ip != "" {
+		nssfContext.RegisterIPv4 = ip
+	}
 	nssfContext.SBIPort = nssfConfig.Configuration.Sbi.Port
 	nssfContext.BindingIPv4 = os.Getenv(nssfConfig.Configuration.Sbi.BindingIPv4)
 	if nssfContext.BindingIPv4 != "" {

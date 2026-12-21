@@ -14,6 +14,8 @@ import (
 	smf_context "github.com/free5gc/smf/internal/context"
 	"github.com/free5gc/smf/internal/logger"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type nchfService struct {
@@ -123,7 +125,7 @@ func (s *nchfService) SendConvergedChargingRequest(
 		return nil, pd, err
 	}
 
-	if smContext.SelectedCHFProfile.NfServices == nil {
+	if smContext.LBChf == "" && smContext.SelectedCHFProfile.NfServices == nil { // [LB 1219] or the chain's CHF
 		errMsg := "no CHF found"
 		return nil, openapi.ProblemDetailsDataNotFound(errMsg), fmt.Errorf("%s", errMsg)
 	}
@@ -134,6 +136,9 @@ func (s *nchfService) SendConvergedChargingRequest(
 		if service.ServiceName == models.ServiceName_NCHF_CONVERGEDCHARGING {
 			client = s.getConvergedChargingClient(service.ApiPrefix)
 		}
+	}
+	if smContext.LBChf != "" {
+		client = s.getConvergedChargingClient(lb.APIRoot(smContext.LBChf)) // [LB 1219] plan 7.7, E12
 	}
 	if client == nil {
 		errMsg := "no CONVERGEDCHARGING-CHF found"

@@ -420,6 +420,9 @@ func (s *nnrfService) SendNFDiscoveryServingAMF(smContext *smf_context.SMContext
 
 // CHFSelection will select CHF for this SM Context
 func (s *nnrfService) CHFSelection(smContext *smf_context.SMContext) error {
+	if smContext.LBChf != "" {
+		return nil // [LB 1219] plan 7.7: the AMF chose the CHF (x-ty-chf)
+	}
 	// Send NFDiscovery for find CHF
 	targetNfType := models.NrfNfManagementNfType_CHF
 	requesterNfType := models.NrfNfManagementNfType_SMF
@@ -458,6 +461,9 @@ func (s *nnrfService) CHFSelection(smContext *smf_context.SMContext) error {
 
 // PCFSelection will select PCF for this SM Context
 func (s *nnrfService) PCFSelection(smContext *smf_context.SMContext) error {
+	if smContext.LBPcf != "" {
+		return nil // [LB 1219] plan 7.7: the AMF chose the PCF (x-ty-pcf)
+	}
 	// [TYcustom 1124 SMF disccache] token ctx is now obtained inside SendSearchNFInstances.
 	// ctx, _, errToken := s.consumer.Context().GetTokenCtx(models.ServiceName_NNRF_DISC, "NRF")
 	// if errToken != nil {

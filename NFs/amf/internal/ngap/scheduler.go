@@ -32,20 +32,27 @@ type Task struct {
 	Conn     net.Conn  // The SCTP association this message arrived on
 	Message  []byte    // The raw NGAP message bytes
 	RecvTime time.Time // Time the message was returned by SCTPRead; used only for AMF_log
+
+	// [LB 1219] Set for a message from the N2 gateway (plan 6.1): the gateway's
+	// gNB number, its frame sequence number (AMF_gw_log), and ViaGW, which makes
+	// DispatchTask hash UEID (the gateway's UE key) whatever the dGNB latch says.
+	GnbID uint32
+	Seq   uint64
+	ViaGW bool
 }
 
 // Worker represents a goroutine that processes tasks from its dedicated queue.
 type Worker struct {
 	ID       int
 	taskChan chan Task
-	stopChan chan struct{} // Signal channel for shutdown
-	stopOnce sync.Once     // Ensures stopChan is closed only once
-	handler  func(conn net.Conn, msg []byte, recvTime time.Time)
+	stopChan chan struct{}                                                     // Signal channel for shutdown
+	stopOnce sync.Once                                                         // Ensures stopChan is closed only once
+	handler  func(conn net.Conn, gnbID uint32, msg []byte, recvTime time.Time) // [LB 1219] +gnbID
 	wg       *sync.WaitGroup
 }
 
 // NewWorker creates and starts a new worker goroutine.
-func NewWorker(id int, bufferSize int, handler func(conn net.Conn, msg []byte, recvTime time.Time), wg *sync.WaitGroup) *Worker {
+func NewWorker(id int, bufferSize int, handler func(conn net.Conn, gnbID uint32, msg []byte, recvTime time.Time), wg *sync.WaitGroup) *Worker {
 	w := &Worker{
 		ID:       id,
 		taskChan: make(chan Task, bufferSize),
@@ -77,7 +84,10 @@ func (w *Worker) run() {
 			// goroutine-local map / runtime.Stack): the handler carries it down to
 			// the NAS layer. This removes the global-lock contention that recvtime
 			// used to cause on the AMF hot path.
-			w.handler(task.Conn, task.Message, task.RecvTime)
+			if task.ViaGW && accesslog.Enabled {
+				accesslog.LogGWUL(task.Seq, task.RecvTime) // [LB 1219] AMF_gw_log, plan 16.4
+			}
+			w.handler(task.Conn, task.GnbID, task.Message, task.RecvTime)
 
 		case <-w.stopChan:
 			logger.NgapLog.Infof("Worker %d: shutdown signal received, draining queue...", w.ID)
@@ -93,7 +103,7 @@ func (w *Worker) drainAndExit() {
 		select {
 		case task := <-w.taskChan:
 			logger.NgapLog.Debugf("Worker %d processing residual message from %v", w.ID, task.Conn.RemoteAddr())
-			w.handler(task.Conn, task.Message, task.RecvTime)
+			w.handler(task.Conn, task.GnbID, task.Message, task.RecvTime)
 		default:
 			// Channel is empty, exit safely
 			logger.NgapLog.Infof("Worker %d: queue drained, stopped.", w.ID)
@@ -185,7 +195,7 @@ func ResolveWorkerPoolSize(configured int) int {
 }
 
 // NewUEScheduler creates a new scheduler with the specified number of workers.
-func NewUEScheduler(numWorkers int, taskBufferSize int, handler func(conn net.Conn, msg []byte, recvTime time.Time)) *UEScheduler {
+func NewUEScheduler(numWorkers int, taskBufferSize int, handler func(conn net.Conn, gnbID uint32, msg []byte, recvTime time.Time)) *UEScheduler {
 	numWorkers = ResolveWorkerPoolSize(numWorkers)
 
 	logger.NgapLog.Infof("Initializing NGAP Scheduler with %d workers "+
@@ -254,7 +264,13 @@ func (s *UEScheduler) workerForConn(conn net.Conn) int {
 // association; otherwise it hashes by UEID (original behaviour).
 func (s *UEScheduler) DispatchTask(task Task) bool {
 	var workerIndex int
-	if s.IsDGNBMode() {
+	// [LB 1219] plan 6.1: the N2 gateway's single association carries every
+	// gNB. Pinning it to one worker (dGNB mode) would put the whole AMF on one
+	// worker, so its messages are always hashed by the UE key the gateway put in
+	// the frame. The latch only counts directly connected gNBs (service.go).
+	if task.ViaGW {
+		workerIndex = s.hashUEID(task.UEID)
+	} else if s.IsDGNBMode() {
 		workerIndex = s.workerForConn(task.Conn)
 		logger.NgapLog.Debugf("Dispatching message from %v to Worker %d (per-association routing)",
 			task.Conn.RemoteAddr(), workerIndex)
@@ -346,7 +362,7 @@ var (
 
 // InitScheduler initializes the global NGAP scheduler.
 // Should be called once during AMF startup.
-func InitScheduler(numWorkers int, taskBufferSize int, handler func(conn net.Conn, msg []byte, recvTime time.Time)) {
+func InitScheduler(numWorkers int, taskBufferSize int, handler func(conn net.Conn, gnbID uint32, msg []byte, recvTime time.Time)) {
 	globalSchedulerOnce.Do(func() {
 		// Apply sensible defaults if invalid values provided
 		numWorkers = ResolveWorkerPoolSize(numWorkers)

@@ -94,7 +94,7 @@ func (s *Server) DeleteUpNodeLink(c *gin.Context) {
 		if upNode, ok := upi.UPNodes[upNodeRef]; ok {
 			if upNode.Type == smf_context.UPNODE_UPF && upNode.UPF != nil {
 				go s.Processor().ReleaseAllResourcesOfUPF(upNode.UPF)
-				upNode.UPF.CancelAssociation()
+				upNode.UPF.StopPFCPAssociation()
 			}
 			upi.UpNodeDelete(upNodeRef)
 			c.JSON(http.StatusOK, gin.H{"status": "OK"})

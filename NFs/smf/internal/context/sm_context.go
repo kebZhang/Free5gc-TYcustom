@@ -20,6 +20,8 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 var (
@@ -160,7 +162,13 @@ type SMContext struct {
 	AMFProfile         models.NrfNfDiscoveryNfProfile
 	SelectedPCFProfile models.NrfNfDiscoveryNfProfile
 	SelectedCHFProfile models.NrfNfDiscoveryNfProfile
-	SmStatusNotifyUri  string
+
+	// [LB 1219] plan 7.7: the instances the AMF chose for this UE ("ip:port",
+	// "" = not sent: the NRF chooses as before). Read from the x-ty-* headers of
+	// the create request; they override UDMProfile / SelectedPCFProfile /
+	// SelectedCHFProfile for this session.
+	LBPcf, LBUdm, LBUdr, LBChf string
+	SmStatusNotifyUri          string
 
 	Tunnel      *UPTunnel
 	DCTunnel    *UPTunnel
@@ -274,6 +282,11 @@ func ResolveRef(id string, pduSessID int32) (string, error) {
 	} else {
 		return "", fmt.Errorf("UE[%s] - PDUSessionID[%d] not found in SMContext", id, pduSessID)
 	}
+}
+
+// LBPathFor returns what a request of this session to dst carries. [LB 1219]
+func (smContext *SMContext) LBPathFor(dst string) lb.Path {
+	return lb.Path{UDM: smContext.LBUdm, UDR: smContext.LBUdr, PCF: smContext.LBPcf, CHF: smContext.LBChf}.For(dst)
 }
 
 func NewSMContext(id string, pduSessID int32) *SMContext {

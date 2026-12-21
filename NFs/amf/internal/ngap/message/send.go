@@ -13,11 +13,19 @@ import (
 	"github.com/free5gc/openapi/models"
 	ngap_metrics "github.com/free5gc/util/metrics/ngap"
 	"github.com/free5gc/util/metrics/utils"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 var emptyCause = ngapType.Cause{Present: 0}
 
 func SendToRan(ran *context.AmfRan, packet []byte) (bool, string) {
+	return sendToRan(ran, packet, 0)
+}
+
+// sendToRan writes one NGAP message to ran. ueKey is the AMF UE NGAP ID of the UE
+// it is for, 0 for non-UE messages; only the N2 gateway frame uses it. [LB 1219]
+func sendToRan(ran *context.AmfRan, packet []byte, ueKey uint64) (bool, string) {
 	defer func() {
 		// This is workaround.
 		// TODO: Handle ran.Conn close event correctly
@@ -49,6 +57,33 @@ func SendToRan(ran *context.AmfRan, packet []byte) (bool, string) {
 
 	ran.Log.Debugf("Send NGAP message To Ran")
 
+	// [LB 1219] plan 5.2 / 6: a gNB behind the N2 gateway gets the gateway frame,
+	// header and NGAP in one Write (one SCTP message); the gateway strips the
+	// header and forwards the NGAP to gNB number ran.GnbID without decoding it.
+	// A directly connected gNB (GnbID 0) is written to exactly as before.
+	if ran.GnbID != 0 {
+		var t0 time.Time
+		if accesslog.Enabled {
+			t0 = time.Now()
+		}
+		seq := context.NextGwDLSeq()
+		frame := make([]byte, lb.FrameHdrLen+len(packet))
+		lb.PutFrameHdr(frame, lb.FrameHdr{Type: lb.FrameNGAP, GnbID: ran.GnbID, UEKey: ueKey, Seq: seq})
+		copy(frame[lb.FrameHdrLen:], packet)
+		var frameNs int64
+		if accesslog.Enabled {
+			frameNs = lb.Since(t0)
+		}
+		if _, err := ran.Conn.Write(frame); err != nil {
+			ran.Log.Errorf("Send error: %+v", err)
+			return false, ngap_metrics.SCTP_SOCKET_WRITE_ERR
+		}
+		if accesslog.Enabled {
+			accesslog.LogGWDL(seq, time.Now(), frameNs) // AMF_gw_log, plan 16.4
+		}
+		return true, ""
+	}
+
 	if n, err := ran.Conn.Write(packet); err != nil {
 		ran.Log.Errorf("Send error: %+v", err)
 		return false, ngap_metrics.SCTP_SOCKET_WRITE_ERR
@@ -75,14 +110,14 @@ func SendToRanUe(ue *context.RanUe, packet []byte) (bool, string) {
 		ue.Log.Warn("AmfUe is nil")
 	}
 
-	ok, cause := SendToRan(ran, packet)
+	ok, cause := sendToRan(ran, packet, lb.UEKeyAMF(ue.AmfUeNgapId)) // [LB 1219] the gateway frame carries the UE
 
 	// AMF_log: record the DL SCTP write time here (SendToRanUe has the UE context).
 	// The GMM send path marked the pending downlink NAS type on this UE's worker
 	// trace; read it back and log asynchronously. No goroutine-local map / lock.
 	if accesslog.Enabled && ok && ue.AmfUe != nil {
 		if nasType, ueID, has := ue.AmfUe.WorkerTrace.DLNas(); has {
-			accesslog.LogNGAP("DL", nasType, ueID, time.Now())
+			accesslog.LogNGAP("DL", nasType, ueID, time.Now(), ran.GnbID, ue.AmfUeNgapId, ue.RanUeNgapId) // [LB 1219] +gnb/ids
 		}
 	}
 	return ok, cause
@@ -872,8 +907,7 @@ func SendPaging(ue *context.AmfUe, ngapBuf []byte) {
 	// 	ngaplog.Errorf("Build Paging failed : %s", err.Error())
 	// }
 	taiList := ue.RegistrationArea[models.AccessType__3_GPP_ACCESS]
-	context.GetSelf().AmfRanPool.Range(func(key, value interface{}) bool {
-		ran := value.(*context.AmfRan)
+	context.GetSelf().RangeAmfRan(func(ran *context.AmfRan) bool { // [LB 1219] was AmfRanPool.Range
 		for _, item := range ran.SupportedTAList {
 			if context.InTaiList(item.Tai, taiList) {
 				ue.GmmLog.Infof("Send Paging to TAI(%+v, Tac:%+v)", item.Tai.PlmnId, item.Tai.Tac)
@@ -889,8 +923,7 @@ func SendPaging(ue *context.AmfUe, ngapBuf []byte) {
 		ue.GmmLog.Infof("Start T3513 timer")
 		ue.T3513 = context.NewTimer(cfg.ExpireTime, cfg.MaxRetryTimes, func(expireTimes int32) {
 			ue.GmmLog.Warnf("T3513 expires, retransmit Paging (retry: %d)", expireTimes)
-			context.GetSelf().AmfRanPool.Range(func(key, value interface{}) bool {
-				ran := value.(*context.AmfRan)
+			context.GetSelf().RangeAmfRan(func(ran *context.AmfRan) bool { // [LB 1219] was AmfRanPool.Range
 				for _, item := range ran.SupportedTAList {
 					if context.InTaiList(item.Tai, taiList) {
 						isPagingSent, additionalCause = SendToRan(ran, ngapBuf)

@@ -38,6 +38,7 @@ type AusfUeContext struct {
 	ServingNetworkName string
 	AuthStatus         models.AusfUeAuthenticationAuthResult
 	UdmUeauUrl         string
+	LBUdr              string // [LB 1219] x-ty-udr from the AMF; sent on to the UDM (plan 7.4)
 
 	// for 5G AKA
 	XresStar string

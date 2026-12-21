@@ -10,6 +10,8 @@ import (
 	"github.com/free5gc/openapi/models"
 	Nudm_UEAU "github.com/free5gc/openapi/udm/UEAuthentication"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type nudmService struct {
@@ -49,6 +51,7 @@ func (s *nudmService) SendAuthResultToUDM(
 	authType models.UdmUeauAuthType,
 	success bool,
 	servingNetworkName, udmUrl string,
+	udr string, // [LB 1219] the UDR of the UE's chain, sent as x-ty-udr ("" = none)
 ) error {
 	timeNow := time.Now()
 	timePtr := &timeNow
@@ -69,6 +72,7 @@ func (s *nudmService) SendAuthResultToUDM(
 	if err != nil {
 		return err
 	}
+	ctx = lb.WithPath(ctx, lb.Path{UDR: udr}) // [LB 1219] after GetTokenCtx, plan 7.2
 
 	request := &Nudm_UEAU.ConfirmAuthRequest{
 		Supi:      &id,        // Make sure this is correctly referenced
@@ -87,6 +91,7 @@ func (s *nudmService) GenerateAuthDataApi(
 	udmUrl string,
 	supiOrSuci string,
 	authInfoReq models.AuthenticationInfoRequest,
+	udr string, // [LB 1219] the UDR of the UE's chain, sent as x-ty-udr ("" = none)
 ) (*models.UdmUeauAuthenticationInfoResult, error) {
 	client := s.getUdmUeauClient(udmUrl)
 
@@ -94,6 +99,7 @@ func (s *nudmService) GenerateAuthDataApi(
 	if err != nil {
 		return nil, err
 	}
+	ctx = lb.WithPath(ctx, lb.Path{UDR: udr}) // [LB 1219] after GetTokenCtx, plan 7.2
 
 	udmAuthInfoReq := models.UdmUeauAuthenticationInfoRequest{
 		SupportedFeatures:     authInfoReq.SupportedFeatures,

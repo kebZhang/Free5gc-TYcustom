@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/mohae/deepcopy"
@@ -14,6 +15,8 @@ import (
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/pcf/internal/util"
 	"github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 func (p *Processor) HandleDeletePoliciesPolAssoId(
@@ -174,7 +177,15 @@ func (p *Processor) HandlePostPolicies(
 ) {
 	logger.AmPolicyLog.Infof("Handle AM Policy Create Request")
 
-	response, locationHeader, problemDetails := p.PostPoliciesProcedure(polAssoId, policyAssociationRequest)
+	// [LB 1219] plan 7.6: the UDR the AMF chose for this UE, read here because
+	// the procedure has no gin.Context.
+	lbT0 := time.Now()
+	lbUdr := lb.FromHeader(c.Request.Header).UDR
+	lbNs := lb.Since(lbT0)
+	response, locationHeader, problemDetails := p.PostPoliciesProcedure(polAssoId, policyAssociationRequest, lbUdr, &lbNs)
+	if lbUdr != "" {
+		c.Set(lb.GinKeyNs, c.GetInt64(lb.GinKeyNs)+lbNs)
+	}
 	if response != nil {
 		// TODO: set gin header
 		c.Header("Location", locationHeader)
@@ -196,6 +207,7 @@ func (p *Processor) HandlePostPolicies(
 
 func (p *Processor) PostPoliciesProcedure(polAssoId string,
 	policyAssociationRequest models.PcfAmPolicyControlPolicyAssociationRequest,
+	lbUdr string, lbNs *int64, // [LB 1219] x-ty-udr ("" = none) and where to add the time it took
 ) (*models.PcfAmPolicyControlPolicyAssociation, string, *models.ProblemDetails) {
 	var response models.PcfAmPolicyControlPolicyAssociation
 	pcfSelf := p.Context()
@@ -213,6 +225,7 @@ func (p *Processor) PostPoliciesProcedure(polAssoId string,
 			ue = newUe
 		}
 	}
+	p.lbSetUdr(ue, lbUdr, lbNs) // [LB 1219]
 	udrUri := p.getUdrUri(ue)
 	if udrUri == "" {
 		// Can't find any UDR support this Ue
@@ -334,6 +347,20 @@ func (p *Processor) SendAMPolicyTerminationRequestNotification(ue *pcf_context.U
 			return
 		}
 		return
+	}
+}
+
+// lbSetUdr makes x-ty-udr the UDR of this UE; a newer value replaces the older
+// one (plan 7.6, D12). AM and SM policies of a UE then read the same UDR, and
+// AMF and SMF reach the same PCF through x-ty-pcf. [LB 1219]
+func (p *Processor) lbSetUdr(ue *pcf_context.UeContext, udr string, ns *int64) {
+	if udr == "" || ue == nil {
+		return
+	}
+	t0 := time.Now()
+	ue.UdrUri = lb.APIRoot(udr)
+	if ns != nil {
+		*ns += lb.Since(t0)
 	}
 }
 

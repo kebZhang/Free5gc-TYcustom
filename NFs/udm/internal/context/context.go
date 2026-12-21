@@ -17,6 +17,8 @@ import (
 	"github.com/free5gc/udm/pkg/factory"
 	"github.com/free5gc/udm/pkg/suci"
 	"github.com/free5gc/util/idgenerator"
+
+	"tycustom.local/autoscaler/agent" // [LB 1219] PodIP
 )
 
 var udmContext = UDMContext{}
@@ -113,6 +115,12 @@ func InitUdmContext(context *UDMContext) {
 		}
 		if sbi.RegisterIPv4 != "" {
 			udmContext.RegisterIPv4 = sbi.RegisterIPv4
+		}
+		// [LB 1219] plan section 8: register this pod's own IP in the NRF, not the
+		// Service name, so every instance is addressable on its own. Not tied to the
+		// LB switch: with one instance per NF it changes nothing.
+		if ip := agent.PodIP(); ip != "" {
+			udmContext.RegisterIPv4 = ip
 		}
 		if sbi.Port != 0 {
 			udmContext.SBIPort = sbi.Port

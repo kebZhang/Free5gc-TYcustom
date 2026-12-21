@@ -14,6 +14,8 @@ import (
 	"github.com/free5gc/openapi/oauth"
 	"github.com/free5gc/udr/internal/logger"
 	"github.com/free5gc/udr/pkg/factory"
+
+	"tycustom.local/autoscaler/agent" // [LB 1219] PodIP
 )
 
 var udrContext = UDRContext{}
@@ -132,6 +134,12 @@ func initUdrContext() {
 		udrContext.UriScheme = models.UriScheme(sbi.Scheme)
 		if sbi.RegisterIPv4 != "" {
 			udrContext.RegisterIPv4 = sbi.RegisterIPv4
+		}
+		// [LB 1219] plan section 8: register this pod's own IP in the NRF, not the
+		// Service name, so every instance is addressable on its own. Not tied to the
+		// LB switch: with one instance per NF it changes nothing.
+		if ip := agent.PodIP(); ip != "" {
+			udrContext.RegisterIPv4 = ip
 		}
 		if sbi.Port != 0 {
 			udrContext.SBIPort = sbi.Port

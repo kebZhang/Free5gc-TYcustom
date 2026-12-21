@@ -20,6 +20,19 @@ import (
 // called free5gc-udr and free5gc-udr-<hash>.
 var nfNames = []string{"AMF", "AUSF", "UDM", "UDR", "PCF", "NRF", "NSSF", "SMF", "CHF"}
 
+// sampledNFs [LB 1219] carry the agent too but are only read and sent the
+// instance table, never commanded, tuned or scaled: the N2 gateway (plan 10.2),
+// Deployment free5gc-n2gw. Read only while lb.enabled; nfNames stays the list of
+// NFs the rules and the config file talk about.
+var sampledNFs = []string{"N2GW"}
+
+// tunable reports whether nf is one of nfNames, the NFs the controller may
+// command. [LB 1219]
+func tunable(nf string) bool { return slices.Contains(nfNames, nf) }
+
+// agentNFs are all NFs whose pods are looked for. [LB 1219]
+func agentNFs() []string { return append(slices.Clone(nfNames), sampledNFs...) }
+
 // maxConns is agent.MaxConns, the size of the pool compiled into the NFs.
 const maxConns = 16
 
@@ -35,9 +48,27 @@ type config struct {
 	Proc     policy.ProcConfig     `yaml:"gomaxprocs"`
 	Instance policy.InstanceConfig `yaml:"instance"`
 	GCTuner  policy.GCTunerConfig  `yaml:"gctuner"` // [GCT 1218] no section = enabled: false
+	LB       lbConfig              `yaml:"lb"`      // [LB 1219] no section = enabled: false
 	Log      struct {
 		Dir string `yaml:"dir"`
 	} `yaml:"log"`
+}
+
+// lbConfig is the lb section (plan 10.1). [LB 1219]
+type lbConfig struct {
+	Enabled           bool    `yaml:"enabled"`
+	PushIntervalMs    int     `yaml:"push_interval_ms"`
+	SBIPort           int     `yaml:"sbi_port"`
+	NGAPPort          int     `yaml:"ngap_port"`
+	DownAfterFailures int     `yaml:"down_after_failures"`
+	DrainTimeoutS     float64 `yaml:"drain_timeout_s"`
+	SMFMaxInstances   int     `yaml:"smf_max_instances"`
+}
+
+// defaultLB is what a key left out of the lb section, or the whole section left
+// out (an older file), means. [LB 1219]
+func defaultLB() lbConfig {
+	return lbConfig{PushIntervalMs: 1000, SBIPort: 8000, NGAPPort: 38412, DownAfterFailures: 3, DrainTimeoutS: 5, SMFMaxInstances: 4}
 }
 
 // loadConfig reads the config file and the table it names (relative to it).
@@ -47,7 +78,7 @@ func loadConfig(path string) (*config, *policy.Table, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	c := &config{}
+	c := &config{LB: defaultLB()} // [LB 1219] keys the file leaves out keep these
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
@@ -92,7 +123,11 @@ func (c *config) check(table *policy.Table) error {
 		}
 	}
 	// "off" never gets here: apply_config.sh stops the controller instead.
-	need(c.Mode == "act" || c.Mode == "observe", "mode must be off, observe or act; the controller cannot run with %q", c.Mode)
+	// [LB 1219] Except with lb.enabled: then the controller has to run anyway and
+	// in mode off only reads, pushes the instance table and assigns SMF indexes
+	// (plan E7, 10.2).
+	need(c.Mode == "act" || c.Mode == "observe" || c.Mode == "off" && c.LB.Enabled,
+		"mode must be off, observe or act; the controller cannot run with %q (off only with lb.enabled)", c.Mode)
 	s := c.Sampling
 	need(s.IntervalMs >= 10, "sampling.interval_ms must be at least 10")
 	need(s.TimeoutMs > 0 && s.TimeoutMs < s.IntervalMs, "sampling.timeout_ms must be between 1 and interval_ms-1")
@@ -147,6 +182,17 @@ func (c *config) check(table *policy.Table) error {
 		need(g.MemRatio > 0 && g.MemRatio <= 1, "gctuner.mem_ratio must be in (0,1]")
 		need(g.ReserveRatio >= 0 && g.ReserveRatio < g.MemRatio, "gctuner.reserve_ratio must be at least 0 and below mem_ratio")
 		need(g.MinGOGC >= 1 && g.MinGOGC <= g.MaxGOGC && g.MaxGOGC <= math.MaxInt32, "gctuner: need 1 <= min_gogc <= max_gogc")
+	}
+	// [LB 1219] Like gctuner, looked at only when switched on.
+	if l := c.LB; l.Enabled {
+		need(s.IntervalMs > 0 && l.PushIntervalMs >= s.IntervalMs && l.PushIntervalMs%s.IntervalMs == 0,
+			"lb.push_interval_ms must be a multiple of sampling.interval_ms")
+		need(l.SBIPort > 0 && l.SBIPort < 65536, "lb.sbi_port is not a port")
+		need(l.NGAPPort > 0 && l.NGAPPort < 65536, "lb.ngap_port is not a port")
+		need(l.DownAfterFailures >= 1, "lb.down_after_failures must be at least 1")
+		need(l.DrainTimeoutS >= 0, "lb.drain_timeout_s must not be negative")
+		// An SMF's TEID range is index x 2^24 (plan 14.2 S5): 256 of them fill the 32 bits.
+		need(l.SMFMaxInstances >= 1 && l.SMFMaxInstances <= 256, "lb.smf_max_instances must be 1..256")
 	}
 	need(c.Log.Dir != "", "log.dir is empty")
 	return errors.Join(errs...)

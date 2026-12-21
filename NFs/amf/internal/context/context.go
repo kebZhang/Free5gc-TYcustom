@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/free5gc/amf/internal/logger"
@@ -19,6 +20,9 @@ import (
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/openapi/oauth"
 	"github.com/free5gc/util/idgenerator"
+
+	"tycustom.local/autoscaler/agent"    // [LB 1219] PodIP
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 var (
@@ -52,35 +56,40 @@ var _ NFContext = &AMFContext{}
 type AMFContext struct {
 	EventSubscriptionIDGenerator *idgenerator.IDGenerator
 	EventSubscriptions           sync.Map
-	UePool                       sync.Map                // map[supi]*AmfUe
-	RanUePool                    sync.Map                // map[AmfUeNgapID]*RanUe
-	AmfRanPool                   sync.Map                // map[net.Conn]*AmfRan
-	LadnPool                     map[string]factory.Ladn // dnn as key
-	SupportTaiLists              []models.Tai
-	ServedGuamiList              []models.Guami
-	PlmnSupportList              []factory.PlmnSupportItem
-	RelativeCapacity             int64
-	NfId                         string
-	Name                         string
-	NfService                    map[models.ServiceName]models.NrfNfManagementNfService // nfservice that amf support
-	UriScheme                    models.UriScheme
-	BindingIPv4                  string
-	SBIPort                      int
-	RegisterIPv4                 string
-	HttpIPv6Address              string
-	TNLWeightFactor              int64
-	SupportDnnLists              []string
-	AMFStatusSubscriptions       sync.Map // map[subscriptionID]models.SubscriptionData
-	NrfUri                       string
-	NrfCertPem                   string
-	SecurityAlgorithm            SecurityAlgorithm
-	NetworkName                  factory.NetworkName
-	NgapIpList                   []string // NGAP Server IP
-	NgapPort                     int
-	T3502Value                   int    // unit is second
-	T3512Value                   int    // unit is second
-	Non3gppDeregTimerValue       int    // unit is second
-	TimeZone                     string // "[+-]HH:MM[+][1-2]", Refer to TS 29.571 - 5.2.2 Simple Data Types
+	UePool                       sync.Map // map[supi]*AmfUe
+	RanUePool                    sync.Map // map[AmfUeNgapID]*RanUe
+	// [LB 1219] was the exported AmfRanPool keyed by net.Conn. Behind the N2
+	// gateway one SCTP association carries many gNBs, so the key is ranKey
+	// (connection, gNB number). Unexported on purpose: every access goes through
+	// the methods below, and an access missed when the key changed would compile
+	// against a sync.Map and silently find nothing (plan section 17 C3).
+	amfRanPool             sync.Map                // ranKey -> *AmfRan
+	LadnPool               map[string]factory.Ladn // dnn as key
+	SupportTaiLists        []models.Tai
+	ServedGuamiList        []models.Guami
+	PlmnSupportList        []factory.PlmnSupportItem
+	RelativeCapacity       int64
+	NfId                   string
+	Name                   string
+	NfService              map[models.ServiceName]models.NrfNfManagementNfService // nfservice that amf support
+	UriScheme              models.UriScheme
+	BindingIPv4            string
+	SBIPort                int
+	RegisterIPv4           string
+	HttpIPv6Address        string
+	TNLWeightFactor        int64
+	SupportDnnLists        []string
+	AMFStatusSubscriptions sync.Map // map[subscriptionID]models.SubscriptionData
+	NrfUri                 string
+	NrfCertPem             string
+	SecurityAlgorithm      SecurityAlgorithm
+	NetworkName            factory.NetworkName
+	NgapIpList             []string // NGAP Server IP
+	NgapPort               int
+	T3502Value             int    // unit is second
+	T3512Value             int    // unit is second
+	Non3gppDeregTimerValue int    // unit is second
+	TimeZone               string // "[+-]HH:MM[+][1-2]", Refer to TS 29.571 - 5.2.2 Simple Data Types
 	// read-only fields
 	T3513Cfg factory.TimerValue
 	T3522Cfg factory.TimerValue
@@ -123,6 +132,12 @@ func InitAmfContext(context *AMFContext) {
 	context.NgapPort = config.GetNgapPort()
 	context.UriScheme = models.UriScheme(config.GetSbiScheme())
 	context.RegisterIPv4 = config.GetSbiRegisterIP()
+	// [LB 1219] plan section 8: register this pod's own IP in the NRF, not the
+	// Service name, so every instance is addressable on its own. Not tied to the
+	// LB switch: with one instance per NF it changes nothing.
+	if ip := agent.PodIP(); ip != "" {
+		context.RegisterIPv4 = ip
+	}
 	context.SBIPort = config.GetSbiPort()
 	context.BindingIPv4 = config.GetSbiBindingIP()
 
@@ -210,6 +225,39 @@ func (context *AMFContext) FreeTmsi(tmsi int64) {
 	tmsiGenerator.FreeID(tmsi)
 }
 
+// [LB 1219] plan D4, 6: behind the N2 gateway every AMF hands out AMF UE NGAP
+// IDs and 5G-TMSIs from its own range, index*100000+1 .. index*100000+99999, so
+// the gateway finds the AMF again with id / 100000. The index comes from the
+// gateway's HELLO, before any UE message; a directly connected AMF never gets one
+// and keeps the original ranges.
+var lbIndex atomic.Int32
+
+// gwDLSeq numbers the frames this AMF sends to the N2 gateway (frame header
+// bytes 13-20, AMF_gw_log), so both sides' latency logs can be joined.
+var gwDLSeq atomic.Uint64
+
+// NextGwDLSeq returns the next downlink frame number. [LB 1219]
+func NextGwDLSeq() uint64 { return gwDLSeq.Add(1) }
+
+// LBIndex returns the AMF number set by SetLBIndex, 0 if none.
+func (context *AMFContext) LBIndex() int { return int(lbIndex.Load()) }
+
+// SetLBIndex sets the AMF number once; a later call (the gateway reconnects)
+// returns the number already in use. The TMSI is an int32, so idx <= 21473.
+func (context *AMFContext) SetLBIndex(idx int) int {
+	if idx <= 0 || idx > (math.MaxInt32-lb.IDsPerAMF)/lb.IDsPerAMF {
+		return int(lbIndex.Load())
+	}
+	if !lbIndex.CompareAndSwap(0, int32(idx)) {
+		return int(lbIndex.Load())
+	}
+	first, last := lb.AMFRange(idx)
+	tmsiGenerator = idgenerator.NewGenerator(first, last)
+	amfUeNGAPIDGenerator = idgenerator.NewGenerator(first, last)
+	logger.CtxLog.Infof("[LB] AMF number %d: AMF UE NGAP IDs and 5G-TMSIs %d..%d", idx, first, last)
+	return idx
+}
+
 func (context *AMFContext) AllocateAmfUeNgapID() (int64, error) {
 	return amfUeNGAPIDGenerator.Allocate()
 }
@@ -217,6 +265,9 @@ func (context *AMFContext) AllocateAmfUeNgapID() (int64, error) {
 func (context *AMFContext) AllocateGutiToUe(ue *AmfUe) {
 	servedGuami := context.ServedGuamiList[0]
 	ue.Tmsi = context.TmsiAllocate()
+	if ue.Tmsi < 0 { // [LB 1219] R7: the callers used to ignore it
+		logger.CtxLog.Errorf("no 5G-TMSI left in this AMF's range: GUTI of this UE is invalid")
+	}
 
 	plmnID := servedGuami.PlmnId.Mcc + servedGuami.PlmnId.Mnc
 	tmsiStr := fmt.Sprintf("%08x", ue.Tmsi)
@@ -306,6 +357,7 @@ func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
 func (context *AMFContext) NewAmfUe(supi string) *AmfUe {
 	ue := AmfUe{}
 	ue.init()
+	ue.LBOn = lb.On() // [LB 1219] fixed for the life of this context (R4)
 
 	if supi != "" {
 		context.AddAmfUeToUePool(&ue, supi)
@@ -364,24 +416,66 @@ func (context *AMFContext) AmfUeFindByPei(pei string) (*AmfUe, bool) {
 	return ue, ok
 }
 
-func (context *AMFContext) NewAmfRan(conn net.Conn) *AmfRan {
+// ranKey identifies a RAN: its SCTP association and, behind the N2 gateway,
+// the gNB number the gateway gave it (0 for a gNB connected directly). [LB 1219]
+type ranKey struct {
+	conn  net.Conn
+	gnbID uint32
+}
+
+// NewAmfRan creates the context of a RAN that sent NG Setup on conn; gnbID is
+// the gateway's gNB number, 0 for a directly connected gNB. [LB 1219] gnbID
+func (context *AMFContext) NewAmfRan(conn net.Conn, gnbID uint32) *AmfRan {
 	ran := AmfRan{}
 	ran.SupportedTAList = make([]SupportedTAI, 0, MaxNumOfTAI*MaxNumOfBroadcastPLMNs)
 	ran.Conn = conn
+	ran.GnbID = gnbID
 	addr := conn.RemoteAddr()
 	if addr != nil {
 		ran.Log = logger.NgapLog.WithField(logger.FieldRanAddr, addr.String())
 	} else {
 		ran.Log = logger.NgapLog.WithField(logger.FieldRanAddr, "(nil)")
 	}
+	if gnbID != 0 {
+		ran.Log = ran.Log.WithField("gnb", gnbID)
+	}
 
-	context.AmfRanPool.Store(conn, &ran)
+	context.amfRanPool.Store(ranKey{conn, gnbID}, &ran)
 	return &ran
 }
 
+// AmfRanFind returns the RAN behind (conn, gnbID). [LB 1219]
+func (context *AMFContext) AmfRanFind(conn net.Conn, gnbID uint32) (*AmfRan, bool) {
+	if value, ok := context.amfRanPool.Load(ranKey{conn, gnbID}); ok {
+		return value.(*AmfRan), true
+	}
+	return nil, false
+}
+
+// RangeAmfRan calls f for every RAN until f returns false. [LB 1219]
+func (context *AMFContext) RangeAmfRan(f func(ran *AmfRan) bool) {
+	context.amfRanPool.Range(func(_, value interface{}) bool {
+		return f(value.(*AmfRan))
+	})
+}
+
+// RansOfConn returns every RAN on one SCTP association: one for a direct gNB,
+// all gNBs behind it for the gateway's association. [LB 1219]
+func (context *AMFContext) RansOfConn(conn net.Conn) []*AmfRan {
+	var rans []*AmfRan
+	context.amfRanPool.Range(func(key, value interface{}) bool {
+		if key.(ranKey).conn == conn {
+			rans = append(rans, value.(*AmfRan))
+		}
+		return true
+	})
+	return rans
+}
+
 // use net.Conn to find RAN context, return *AmfRan and ok bit
+// [LB 1219] Only for a directly connected gNB (gNB number 0); use AmfRanFind.
 func (context *AMFContext) AmfRanFindByConn(conn net.Conn) (*AmfRan, bool) {
-	if value, ok := context.AmfRanPool.Load(conn); ok {
+	if value, ok := context.amfRanPool.Load(ranKey{conn, 0}); ok {
 		return value.(*AmfRan), ok
 	}
 	return nil, false
@@ -391,7 +485,7 @@ func (context *AMFContext) AmfRanFindByConn(conn net.Conn) (*AmfRan, bool) {
 func (context *AMFContext) AmfRanFindByRanID(ranNodeID models.GlobalRanNodeId) (*AmfRan, bool) {
 	var ran *AmfRan
 	var ok bool
-	context.AmfRanPool.Range(func(key, value interface{}) bool {
+	context.amfRanPool.Range(func(key, value interface{}) bool {
 		amfRan := value.(*AmfRan)
 		if amfRan.RanId == nil {
 			return true
@@ -423,8 +517,9 @@ func (context *AMFContext) AmfRanFindByRanID(ranNodeID models.GlobalRanNodeId) (
 	return ran, ok
 }
 
-func (context *AMFContext) DeleteAmfRan(conn net.Conn) {
-	context.AmfRanPool.Delete(conn)
+// DeleteAmfRan removes ran from the pool. [LB 1219] was keyed by its conn.
+func (context *AMFContext) DeleteAmfRan(ran *AmfRan) {
+	context.amfRanPool.Delete(ranKey{ran.Conn, ran.GnbID})
 }
 
 func (context *AMFContext) InSupportDnnList(targetDnn string) bool {
@@ -516,7 +611,7 @@ func (context *AMFContext) InitNFService(serivceName []string, version string) {
 
 // Reset AMF Context
 func (context *AMFContext) Reset() {
-	context.AmfRanPool.Range(func(key, value interface{}) bool {
+	context.amfRanPool.Range(func(key, value interface{}) bool {
 		context.UePool.Delete(key)
 		return true
 	})

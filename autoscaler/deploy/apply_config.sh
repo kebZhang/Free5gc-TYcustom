@@ -12,6 +12,15 @@ set -euo pipefail
 #   and the running controller is left as it is.
 # mode: off -> sets everything the autoscaler changed back to "initial", then
 #   stops the controller. Run it without load.
+#
+# [LB 1219] lb.enabled (modify_plan/LB_plan_1219.md sections 9, 12):
+#   true  -> the controller runs in every mode (mode: off = it only pushes the
+#            instance table), and the N2 gateway (n2gw-deploy.yaml, next to this
+#            script) is deployed; PacketRusher connects to it (entry_free5gc.sh).
+#   false -> the gateway is deleted; mode: off stops the controller as before.
+#   A change of lb.enabled restarts the NFs (not the NRF), so that no UE starts
+#   under one setting and goes on under the other (plan R14). Switch only between
+#   two runs; restart the UPF before the next run (plan R16).
 # ============================================================
 NAMESPACE="${NAMESPACE:-free5gc}"
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -30,7 +39,58 @@ was_changed() {
 }
 
 MODE="$(sed -nE 's/^mode: *"?([a-z]+).*/\1/p' autoscaler.yaml)"
-if [ "$MODE" = off ]; then
+
+# [LB 1219] A file without an lb section is off.
+LB_ENABLED="$(sed -nE '/^lb:/,/^[^ #]/ s/^ +enabled: *(true|false).*/\1/p' autoscaler.yaml | head -n1)"
+LB_ENABLED="${LB_ENABLED:-false}"
+LB_STATE_FILE=lb_state.txt   # lb.enabled as last applied
+LB_NFS="amf ausf udm udr pcf nssf smf chf"
+
+# [LB 1219] Restart the NFs when lb.enabled changed (plan R14).
+lb_restart_nfs() {
+  local prev nf smf_container smf_lb smf_restarted=false
+  prev="$(cat "$LB_STATE_FILE" 2>/dev/null || echo false)"
+
+  # The SMF must know its LB mode before the controller's first table arrives.
+  # Derive the startup environment from the same lb.enabled switch; subsequent
+  # scale-outs inherit it from the Deployment's pod template.
+  smf_lb="$(kc get deploy free5gc-smf --ignore-not-found -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="TY_LB_ENABLED")].value}')"
+  if [ "${smf_lb:-false}" != "$LB_ENABLED" ]; then
+    smf_container="$(kc get deploy free5gc-smf -o jsonpath='{.spec.template.spec.containers[0].name}')"
+    kc set env deploy/free5gc-smf --containers="$smf_container" "TY_LB_ENABLED=$LB_ENABLED"
+    smf_restarted=true
+  fi
+
+  if [ "$prev" = "$LB_ENABLED" ]; then
+    if [ "$smf_restarted" = true ]; then
+      kc rollout status deploy/free5gc-smf --timeout=180s
+    fi
+    return 0
+  fi
+  echo "lb.enabled: ${prev} -> ${LB_ENABLED}: restarting the NFs (${LB_NFS})"
+  for nf in $LB_NFS; do
+    # Updating the SMF environment has already started its rollout.
+    if [ "$nf" = smf ] && [ "$smf_restarted" = true ]; then continue; fi
+    kc rollout restart "deploy/free5gc-${nf}"
+  done
+  for nf in $LB_NFS; do kc rollout status "deploy/free5gc-${nf}" --timeout=180s; done
+}
+
+# [LB 1219] Deploy the N2 gateway with LB on, delete it with LB off (plan 12).
+lb_apply_gateway() {
+  local nf_image
+  if [ "$LB_ENABLED" = true ]; then
+    nf_image="$(kc get deploy free5gc-amf -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    sed "s|__NAMESPACE__|${NAMESPACE}|g; s|__IMAGE__|${nf_image}|g" n2gw-deploy.yaml | kc apply -f -
+    kc rollout status deploy/free5gc-n2gw --timeout=60s
+    echo "N2 gateway: free5gc-n2gw (image ${nf_image}); PacketRusher connects to it"
+  else
+    kc delete deploy/free5gc-n2gw svc/free5gc-n2gw --ignore-not-found
+  fi
+  echo "$LB_ENABLED" > "$LB_STATE_FILE"
+}
+
+if [ "$MODE" = off ] && [ "$LB_ENABLED" != true ]; then
   RESET=ok
   if [ "$(kc get deploy autoscaler -o jsonpath='{.spec.replicas}' --ignore-not-found)" = 1 ]; then
     if was_changed; then
@@ -39,6 +99,8 @@ if [ "$MODE" = off ]; then
     kc scale deploy/autoscaler --replicas=0
     kc wait --for=delete pod -l app=autoscaler --timeout=60s
   fi
+  lb_restart_nfs    # [LB 1219]
+  lb_apply_gateway  # [LB 1219] deletes it: lb.enabled is false here
   echo "Autoscaler is OFF: nothing is measured, decided or logged."
   if [ "$RESET" = failed ]; then
     echo "WARNING: not everything is back at its initial value (see above). Restart the NFs before you measure."
@@ -46,6 +108,13 @@ if [ "$MODE" = off ]; then
   fi
   exit 0
 fi
+
+# [LB 1219] mode off with LB: the controller stays, pushing tables only. What it
+# tuned before goes back to "initial" first, as with a plain mode off.
+if [ "$MODE" = off ] && [ "$(kc get deploy autoscaler -o jsonpath='{.spec.replicas}' --ignore-not-found)" = 1 ] && was_changed; then
+  "$HOME/reset_autoscaler.sh" || echo "WARNING: not everything is back at its initial value. Restart the NFs before you measure."
+fi
+lb_restart_nfs  # [LB 1219] before the controller (plan 9: NFs, then the controller, then the gateway)
 
 # [HPA 1218] The free5gc chart gives every NF an HPA with min = max = 1 (no values switch to turn it
 # off) and helm recreates them on every upgrade: they scale an instance the autoscaler adds straight
@@ -80,5 +149,6 @@ if ! kc rollout status deploy/autoscaler --timeout=60s; then
 fi
 sleep 1
 kc logs deploy/autoscaler --tail=5
-echo "Autoscaler is ON, mode: ${MODE}"
+lb_apply_gateway  # [LB 1219] after the controller: it connects to the AMFs the table names
+echo "Autoscaler is ON, mode: ${MODE}, lb.enabled: ${LB_ENABLED}"
 echo "Decisions: ${LOG_DIR}/autoscaler_decisions.txt   samples: ${LOG_DIR}/autoscaler_samples.txt"

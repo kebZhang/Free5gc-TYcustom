@@ -20,7 +20,8 @@ import (
 	"github.com/free5gc/amf/pkg/service"
 	logger_util "github.com/free5gc/util/logger"
 	"github.com/free5gc/util/version"
-	"tycustom.local/autoscaler/agent" // [AS 1216]
+	"tycustom.local/autoscaler/agent"    // [AS 1216]
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 var AMF *service.AmfApp
@@ -87,6 +88,9 @@ func main() {
 		InboundActive:   http2.InboundActive,
 		GoAway:          http2.GoAway,
 	})
+	// [LB 1219] plan 7.1: warm up the connection to every new instance of the NFs
+	// this one calls, through the very client the UE requests use.
+	lb.SetWarmer(accesslog.Client(), "AUSF", "UDM", "PCF", "SMF", "NSSF")
 
 	app := cli.NewApp()
 	app.Name = "amf"

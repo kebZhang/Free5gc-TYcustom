@@ -43,6 +43,7 @@ RUN set -eux; \
 
 # ------------------------------------------------------------
 # 4. 对九个 NF 运行 go mod tidy
+#    [LB 1219] n2gw (N2 gateway) 也在这里 tidy；它不用 x/net，所以不在第 3、5、8 步的 xnet 检查里
 #
 # 作用：
 #   - 重新读取本地 /src/xnet/go.mod
@@ -54,7 +55,7 @@ RUN set -eux; \
 # 不会修改宿主机上的源代码文件。
 # ------------------------------------------------------------
 RUN set -eux; \
-    for nf in amf ausf nrf nssf pcf smf udm udr chf; do \
+    for nf in amf ausf nrf nssf pcf smf udm udr chf n2gw; do \
       echo "================================================"; \
       echo "Running go mod tidy for $nf"; \
       echo "================================================"; \
@@ -77,8 +78,9 @@ RUN set -eux; \
     done
 
 # [AS 1216] 九个 NF 的 autoscaler agent 也必须解析到本地副本 (/src/autoscaler/agent)
+# [LB 1219] n2gw 同样 (agent/lb 包里有帧格式和 PPID，必须和 AMF 用同一份)
 RUN set -eux; \
-    for nf in amf ausf nrf nssf pcf smf udm udr chf; do \
+    for nf in amf ausf nrf nssf pcf smf udm udr chf n2gw; do \
       cd "/src/NFs/$nf"; \
       test "$(go list -m -f '{{with .Replace}}{{.Dir}}{{end}}' tycustom.local/autoscaler/agent)" = "/src/autoscaler/agent"; \
     done
@@ -109,7 +111,7 @@ RUN set -eux; \
 # ------------------------------------------------------------
 RUN set -eux; \
     mkdir -p /out; \
-    for nf in amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf; do \
+    for nf in amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf n2gw; do \
       echo "================================================"; \
       echo "Building $nf"; \
       echo "================================================"; \
@@ -149,7 +151,7 @@ RUN set -eux; \
 # ------------------------------------------------------------
 RUN set -eux; \
     ls -lh /out; \
-    for nf in amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf; do \
+    for nf in amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf n2gw; do \
       test -s "/out/$nf"; \
     done
 
@@ -232,11 +234,12 @@ COPY autoscaler/deploy/reset_autoscaler.sh /free5gc/tools/reset_autoscaler.sh
 COPY autoscaler/deploy/force_gctuner_gc_1218.sh /free5gc/tools/force_gctuner_gc_1218.sh
 
 # deploy.sh 读这个 label 判断镜像里有没有 upf（没有就让 UPF 用官方镜像）
-LABEL tycustom.nfs="amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf upf"
+# [LB 1219] + n2gw (/free5gc/n2gw, the N2 gateway; deployed only with lb.enabled)
+LABEL tycustom.nfs="amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf upf n2gw"
 
 # 确认 runtime image 内所有二进制存在
 RUN set -eux; \
-    for nf in amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf upf; do \
+    for nf in amf ausf bsf nrf nssf pcf smf udm udr chf nef n3iwf tngf upf n2gw; do \
       test -x "/free5gc/$nf"; \
     done; \
     ls -lh /free5gc

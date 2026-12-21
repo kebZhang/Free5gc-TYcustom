@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http2"
 	"tycustom.local/autoscaler/agent"
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 // maxSniffBody caps how many bytes of a request body we will read to extract a
@@ -246,6 +247,11 @@ func newLoggingRoundTripper() *loggingRoundTripper {
 }
 
 func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	// [LB 1219] First, before the logging switch, so LB works with logging off:
+	// put the instance chain the caller attached (lb.WithPath) into x-ty-*
+	// headers, in place (plan 7.2). Costs one context lookup when there is none.
+	lbPath, lbInjNs := lb.Inject(req)
+
 	// Take the address rather than the array: a Go array is a value, so
 	// assigning it would copy every element on each request. The cursor map is
 	// selected by the same test, so a request is always counted on the cursor
@@ -285,7 +291,9 @@ func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	// dealt round-robin) and send the request untouched -- no body sniffing, no
 	// httptrace or fork trace on its context, no clock reads, no log line.
 	if !Enabled {
-		return base.RoundTrip(req)
+		resp, err := base.RoundTrip(req)
+		lb.AfterRoundTrip(req, resp, err) // [LB 1219] plan E19
+		return resp, err
 	}
 
 	dst := dstNFFromURL(req)
@@ -423,7 +431,9 @@ func (l *loggingRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	// would otherwise look like duplicate keys.
 	LogHTTP(dst, method, uri, ueID, connID, connSlot, connReused,
 		streamID, retryCount,
-		reqTime, mStart, mAcq, mRel, wroteTime, gotFirstByte, respTime)
+		reqTime, mStart, mAcq, mRel, wroteTime, gotFirstByte, respTime,
+		lbPath, lbInjNs)
+	lb.AfterRoundTrip(req, resp, err) // [LB 1219] plan E19, after the line is queued
 	return resp, err
 }
 
@@ -561,7 +571,8 @@ func InboundLogger() gin.HandlerFunc {
 		}
 
 		LogHTTPInbound(method, uri, ueID, connID, srvReqID, streamID,
-			handlerGo, reqTime, respTime, recvWholeReq, reqHadBody)
+			handlerGo, reqTime, respTime, recvWholeReq, reqHadBody,
+			c.GetInt64(lb.GinKeyNs)) // [LB 1219] set by the NF's LB step, 0 if none
 	}
 }
 

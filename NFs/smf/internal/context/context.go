@@ -16,6 +16,8 @@ import (
 	"github.com/free5gc/smf/internal/logger"
 	"github.com/free5gc/smf/pkg/factory"
 	"github.com/free5gc/util/idgenerator"
+
+	"tycustom.local/autoscaler/agent" // [LB 1219] PodIP
 )
 
 func Init(config *factory.Config) {
@@ -153,6 +155,12 @@ func InitSmfContext(config *factory.Config) {
 		if sbi.RegisterIPv4 != "" {
 			smfContext.RegisterIPv4 = sbi.RegisterIPv4
 		}
+		// [LB 1219] plan section 8: register this pod's own IP in the NRF, not the
+		// Service name, so every instance is addressable on its own. Not tied to the
+		// LB switch: with one instance per NF it changes nothing.
+		if ip := agent.PodIP(); ip != "" {
+			smfContext.RegisterIPv4 = ip
+		}
 		if sbi.Port != 0 {
 			smfContext.SBIPort = sbi.Port
 		}
@@ -203,6 +211,20 @@ func InitSmfContext(config *factory.Config) {
 					NodeIdType: pfcpType.NodeIdTypeIpv6Address,
 					IP:         ip,
 				}
+			}
+		}
+
+		// [LB 1219] plan 14.2 S2 (and section 3 item 3: whether or not LB is on):
+		// this pod's IP is the PFCP NodeID and both addresses. With several SMFs
+		// on one UPF each is its own PFCP node to the UPF, so their sessions,
+		// SEIDs and reports stay apart. A restarted SMF gets a new IP and the UPF
+		// keeps its old sessions (R16): restart the UPF before each run.
+		if ip := agent.PodIP(); ip != "" {
+			smfContext.ListenAddr = ip
+			smfContext.ExternalAddr = ip
+			smfContext.CPNodeID = pfcpType.NodeID{
+				NodeIdType: pfcpType.NodeIdTypeIpv4Address,
+				IP:         net.ParseIP(ip).To4(),
 			}
 		}
 
@@ -260,6 +282,7 @@ func InitSmfContext(config *factory.Config) {
 	TeidGenerator = idgenerator.NewGenerator(1, math.MaxUint32)
 
 	smfContext.Ues = InitSmfUeData()
+	startLB() // [LB 1219] lb.go: SMF number, TEID range, UE IP share, lb_ready
 }
 
 func InitSMFUERouting(routingConfig *factory.RoutingConfig) {

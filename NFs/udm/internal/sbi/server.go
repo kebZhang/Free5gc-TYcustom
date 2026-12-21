@@ -28,6 +28,10 @@ import (
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
+
+	udm_context "github.com/free5gc/udm/internal/context" // [LB 1219]
 )
 
 type ServerUdm interface {
@@ -150,6 +154,18 @@ func newRouter(s *Server) *gin.Engine {
 	if accesslog.Enabled {
 		router.Use(accesslog.InboundLogger())
 	}
+	// [LB 1219] plan 7.5: x-ty-udr names the UDR of the UE in the path. Taken
+	// before the handler runs, so getUdrURI finds it in the UE context. Must come
+	// after InboundLogger, which reads lb_ns after c.Next().
+	router.Use(func(c *gin.Context) {
+		id := c.Param("supi")
+		if id == "" {
+			id = c.Param("ueId")
+		}
+		if ns := udm_context.GetSelf().LBSetUdr(c.Request.Header, id); ns > 0 {
+			c.Set(lb.GinKeyNs, c.GetInt64(lb.GinKeyNs)+ns)
+		}
+	})
 
 	// EE
 	udmEERoutes := s.getEventExposureRoutes()

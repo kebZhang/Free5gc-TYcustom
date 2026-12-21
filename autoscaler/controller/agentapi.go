@@ -34,7 +34,10 @@ type agentMetrics struct {
 	HeapLiveBytes uint64               `json:"heap_live_bytes"` // [GCT 1218] alive at the end of the last GC
 	GCTuner       *agentGCTuner        `json:"gctuner"`         // [GCT 1218] nil: agent built before, no gctuner
 	NGAPConns     int                  `json:"ngap_conns"`
-	Event         map[string]struct {
+	// [LB 1219] plan 10.3. Pointers: an agent built before 12-19 sends neither.
+	LBReady *bool `json:"lb_ready"` // it has a table and can take UEs; nil counts as true
+	LBIndex *int  `json:"lb_index"` // SMF: the index the process works with, -1 = none
+	Event   map[string]struct {
 		Started   int64   `json:"started"`
 		Done      int64   `json:"done"`
 		LatencyNs int64   `json:"latency_ns"`
@@ -132,6 +135,26 @@ func (a *agentClient) commandWithin(ctx context.Context, base string, c agentCom
 			return r, err
 		}
 	}
+}
+
+// lbView posts the instance table (POST /agent/v1/lbview, plan 10.2). The agent
+// answers 204. [LB 1219]
+func (a *agentClient) lbView(ctx context.Context, base string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/agent/v1/lbview", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := a.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+	if res.StatusCode/100 != 2 {
+		return refused{fmt.Sprintf("%d %s", res.StatusCode, bytes.TrimSpace(raw))}
+	}
+	return nil
 }
 
 func (a *agentClient) do(req *http.Request, out any) error {

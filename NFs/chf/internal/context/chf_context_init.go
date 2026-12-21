@@ -13,6 +13,8 @@ import (
 	"github.com/free5gc/chf/pkg/factory"
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/util/idgenerator"
+
+	"tycustom.local/autoscaler/agent" // [LB 1219] PodIP
 )
 
 // Init CHF Context from config file
@@ -35,6 +37,12 @@ func InitChfContext(context *CHFContext) {
 	if sbi != nil {
 		if sbi.RegisterIPv4 != "" {
 			context.RegisterIPv4 = sbi.RegisterIPv4
+		}
+		// [LB 1219] plan section 8: register this pod's own IP in the NRF, not the
+		// Service name, so every instance is addressable on its own. Not tied to the
+		// LB switch: with one instance per NF it changes nothing.
+		if ip := agent.PodIP(); ip != "" {
+			context.RegisterIPv4 = ip
 		}
 		if sbi.Port != 0 {
 			context.SBIPort = sbi.Port

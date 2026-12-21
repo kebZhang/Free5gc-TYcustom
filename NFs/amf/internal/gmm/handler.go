@@ -36,6 +36,8 @@ import (
 	"github.com/free5gc/util/fsm"
 	nasMetrics "github.com/free5gc/util/metrics/nas"
 	"github.com/free5gc/util/validator"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 const psiArraySize = 16
@@ -630,6 +632,15 @@ func HandleInitialRegistration(ue *context.AmfUe, anType models.AccessType) erro
 
 	amfSelf := context.GetSelf()
 
+	// Authentication can be skipped when a valid security context already
+	// exists. Complete any missing NRF-backed bindings before using them.
+	if ue.LBOn && (ue.LBAusf == "" || ue.LBUdm == "" || ue.LBUdr == "" || ue.LBPcf == "") {
+		if err := consumer.GetConsumer().SelectLBChain(ue); err != nil {
+			gmm_message.SendRegistrationReject(ue.RanUe[anType], nasMessage.Cause5GMMCongestion, "")
+			return err
+		}
+	}
+
 	// update Kgnb/Kn3iwf
 	ue.UpdateSecurityContext(anType)
 
@@ -705,29 +716,35 @@ func HandleInitialRegistration(ue *context.AmfUe, anType models.AccessType) erro
 	// if ue.PcfId != "" {
 
 	// }
-	for {
-		resp, err := consumer.GetConsumer().SendSearchNFInstances(
-			amfSelf.NrfUri, models.NrfNfManagementNfType_PCF, models.NrfNfManagementNfType_AMF, &param)
-		if err != nil {
-			ue.GmmLog.Error("AMF can not select an PCF by NRF")
-		} else {
-			// select the first PCF, TODO: select base on other info
-			var pcfUri string
-			for index := range resp.NfInstances {
-				pcfUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NPCF_AM_POLICY_CONTROL,
-					models.NfServiceStatus_REGISTERED)
-				if pcfUri != "" {
-					ue.PcfId = resp.NfInstances[index].NfInstanceId
+	// [LB 1219] plan 7.3: the PCF of the chain; the SMF gets the same one in
+	// x-ty-pcf, so SM policies find the AM policy (7.6). Otherwise the NRF.
+	if ue.LBPcf != "" {
+		ue.PcfUri = lb.APIRoot(ue.LBPcf)
+	} else {
+		for {
+			resp, err := consumer.GetConsumer().SendSearchNFInstances(
+				amfSelf.NrfUri, models.NrfNfManagementNfType_PCF, models.NrfNfManagementNfType_AMF, &param)
+			if err != nil {
+				ue.GmmLog.Error("AMF can not select an PCF by NRF")
+			} else {
+				// select the first PCF, TODO: select base on other info
+				var pcfUri string
+				for index := range resp.NfInstances {
+					pcfUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NPCF_AM_POLICY_CONTROL,
+						models.NfServiceStatus_REGISTERED)
+					if pcfUri != "" {
+						ue.PcfId = resp.NfInstances[index].NfInstanceId
+						break
+					}
+				}
+				if ue.PcfUri = pcfUri; ue.PcfUri == "" {
+					ue.GmmLog.Error("AMF can not select an PCF by NRF")
+				} else {
 					break
 				}
 			}
-			if ue.PcfUri = pcfUri; ue.PcfUri == "" {
-				ue.GmmLog.Error("AMF can not select an PCF by NRF")
-			} else {
-				break
-			}
+			time.Sleep(500 * time.Millisecond) // sleep a while when search NF Instance fail
 		}
-		time.Sleep(500 * time.Millisecond) // sleep a while when search NF Instance fail
 	}
 
 	problemDetails, err := consumer.GetConsumer().AMPolicyControlCreate(ue, anType)
@@ -1005,32 +1022,44 @@ func communicateWithUDM(ue *context.AmfUe, accessType models.AccessType) error {
 	ue.GmmLog.Debugln("communicateWithUDM")
 	amfSelf := context.GetSelf()
 
-	// UDM selection described in TS 23.501 6.3.8
-	// TODO: consider udm group id, Routing ID part of SUCI, GPSI or External Group ID (e.g., by the NEF)
-	param := Nnrf_NFDiscovery.SearchNFInstancesRequest{
-		Supi: &ue.Supi,
-	}
-	resp, err := consumer.GetConsumer().SendSearchNFInstances(
-		amfSelf.NrfUri, models.NrfNfManagementNfType_UDM, models.NrfNfManagementNfType_AMF, &param)
-	if err != nil {
-		return errors.Errorf("AMF can not select an UDM by NRF: SendSearchNFInstances failed")
-	}
-
-	var uecmUri, sdmUri string
-	for index := range resp.NfInstances {
-		ue.UdmId = resp.NfInstances[index].NfInstanceId
-		uecmUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NUDM_UECM,
-			models.NfServiceStatus_REGISTERED)
-		sdmUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NUDM_SDM,
-			models.NfServiceStatus_REGISTERED)
-		if uecmUri != "" && sdmUri != "" {
-			break
+	if ue.LBOn && (ue.LBUdm == "" || ue.LBUdr == "") {
+		if err := consumer.GetConsumer().SelectLBChain(ue); err != nil {
+			return err
 		}
 	}
-	ue.NudmUECMUri = uecmUri
-	ue.NudmSDMUri = sdmUri
-	if ue.NudmUECMUri == "" || ue.NudmSDMUri == "" {
-		return errors.Errorf("AMF can not select an UDM by NRF: SearchNFServiceUri failed")
+
+	// [LB 1219] plan 7.3: the UDM of the chain; otherwise the NRF as before.
+	if ue.LBUdm != "" {
+		ue.NudmUECMUri = lb.APIRoot(ue.LBUdm)
+		ue.NudmSDMUri = ue.NudmUECMUri
+	} else {
+		// UDM selection described in TS 23.501 6.3.8
+		// TODO: consider udm group id, Routing ID part of SUCI, GPSI or External Group ID (e.g., by the NEF)
+		param := Nnrf_NFDiscovery.SearchNFInstancesRequest{
+			Supi: &ue.Supi,
+		}
+		resp, err := consumer.GetConsumer().SendSearchNFInstances(
+			amfSelf.NrfUri, models.NrfNfManagementNfType_UDM, models.NrfNfManagementNfType_AMF, &param)
+		if err != nil {
+			return errors.Errorf("AMF can not select an UDM by NRF: SendSearchNFInstances failed")
+		}
+
+		var uecmUri, sdmUri string
+		for index := range resp.NfInstances {
+			ue.UdmId = resp.NfInstances[index].NfInstanceId
+			uecmUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NUDM_UECM,
+				models.NfServiceStatus_REGISTERED)
+			sdmUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NUDM_SDM,
+				models.NfServiceStatus_REGISTERED)
+			if uecmUri != "" && sdmUri != "" {
+				break
+			}
+		}
+		ue.NudmUECMUri = uecmUri
+		ue.NudmSDMUri = sdmUri
+		if ue.NudmUECMUri == "" || ue.NudmSDMUri == "" {
+			return errors.Errorf("AMF can not select an UDM by NRF: SearchNFServiceUri failed")
+		}
 	}
 
 	problemDetails, err := consumer.GetConsumer().UeCmRegistration(ue, accessType, true)
@@ -1677,33 +1706,47 @@ func AuthenticationProcedure(ue *context.AmfUe, accessType models.AccessType) (b
 
 	amfSelf := context.GetSelf()
 
-	// TODO: consider ausf group id, Routing ID part of SUCI
-	param := Nnrf_NFDiscovery.SearchNFInstancesRequest{}
-	resp, err := consumer.GetConsumer().SendSearchNFInstances(
-		amfSelf.NrfUri, models.NrfNfManagementNfType_AUSF, models.NrfNfManagementNfType_AMF, &param)
-	if err != nil {
-		ue.GmmLog.Error("AMF can not select an AUSF by NRF")
-		gmm_message.SendRegistrationReject(ue.RanUe[accessType], nasMessage.Cause5GMMCongestion, "")
-		return false, err
-	}
-
-	// select the first AUSF, TODO: select base on other info
-	var ausfUri string
-	for index := range resp.NfInstances {
-		ue.AusfId = resp.NfInstances[index].NfInstanceId
-		ausfUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NAUSF_AUTH,
-			models.NfServiceStatus_REGISTERED)
-		if ausfUri != "" {
-			break
+	// [LB 1219] plan 7.3: the whole chain (AUSF, UDM, UDR, PCF, CHF) is chosen
+	// here once, before the AUSF. NRF fallback also stores the instance in the
+	// UE's chain so the AUSF and later consumers follow the same binding.
+	if ue.LBOn {
+		if err := consumer.GetConsumer().SelectLBChain(ue); err != nil {
+			ue.GmmLog.Errorf("Select LB chain: %v", err)
+			gmm_message.SendRegistrationReject(ue.RanUe[accessType], nasMessage.Cause5GMMCongestion, "")
+			return false, err
 		}
 	}
-	if ausfUri == "" {
-		err = fmt.Errorf("AMF can not select an AUSF by NRF")
-		ue.GmmLog.Error(err)
-		gmm_message.SendRegistrationReject(ue.RanUe[accessType], nasMessage.Cause5GMMCongestion, "")
-		return false, err
+	if ue.LBAusf != "" {
+		ue.AusfUri = lb.APIRoot(ue.LBAusf)
+	} else {
+		// TODO: consider ausf group id, Routing ID part of SUCI
+		param := Nnrf_NFDiscovery.SearchNFInstancesRequest{}
+		resp, err := consumer.GetConsumer().SendSearchNFInstances(
+			amfSelf.NrfUri, models.NrfNfManagementNfType_AUSF, models.NrfNfManagementNfType_AMF, &param)
+		if err != nil {
+			ue.GmmLog.Error("AMF can not select an AUSF by NRF")
+			gmm_message.SendRegistrationReject(ue.RanUe[accessType], nasMessage.Cause5GMMCongestion, "")
+			return false, err
+		}
+
+		// select the first AUSF, TODO: select base on other info
+		var ausfUri string
+		for index := range resp.NfInstances {
+			ue.AusfId = resp.NfInstances[index].NfInstanceId
+			ausfUri = util.SearchNFServiceUri(&resp.NfInstances[index], models.ServiceName_NAUSF_AUTH,
+				models.NfServiceStatus_REGISTERED)
+			if ausfUri != "" {
+				break
+			}
+		}
+		if ausfUri == "" {
+			err = fmt.Errorf("AMF can not select an AUSF by NRF")
+			ue.GmmLog.Error(err)
+			gmm_message.SendRegistrationReject(ue.RanUe[accessType], nasMessage.Cause5GMMCongestion, "")
+			return false, err
+		}
+		ue.AusfUri = ausfUri
 	}
-	ue.AusfUri = ausfUri
 
 	response, problemDetails, err := consumer.GetConsumer().SendUEAuthenticationAuthenticateRequest(ue, nil)
 	if err != nil {

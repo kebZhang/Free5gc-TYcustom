@@ -76,6 +76,7 @@ func (s *nausfService) SendUEAuthenticationAuthenticateRequest(ue *amf_context.A
 	if err != nil {
 		return nil, nil, err
 	}
+	ctx = ue.LBCtx(ctx, "AUSF") // [LB 1219] x-ty-* headers, plan 7.3
 
 	authReq := Nausf_UEAuthentication.UeAuthenticationsPostRequest{
 		AuthenticationInfo: &authInfo,
@@ -129,6 +130,7 @@ func (s *nausfService) SendAuth5gAkaConfirmRequest(ue *amf_context.AmfUe, resSta
 	if err != nil {
 		return nil, nil, err
 	}
+	ctx = ue.LBCtx(ctx, "AUSF") // [LB 1219] x-ty-* headers, plan 7.3
 	// confirmUri.RequestURI() = "/nausf-auth/v1/ue-authentications/{authctxId}/5g-aka-confirmation"
 	// splituri = ["","nausf-auth","ue-authentications",{authctxId},"5g-aka-confirmation"]
 	// authctxId = {authctxId}
@@ -209,6 +211,7 @@ func (s *nausfService) SendEapAuthConfirmRequest(ue *amf_context.AmfUe, eapMsg n
 	if err != nil {
 		return nil, nil, err
 	}
+	ctx = ue.LBCtx(ctx, "AUSF") // [LB 1219] x-ty-* headers, plan 7.3
 
 	eapSession, localErr := client.DefaultApi.EapAuthMethod(ctx, &eapSessionReq)
 

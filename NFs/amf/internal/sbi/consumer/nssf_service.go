@@ -9,6 +9,8 @@ import (
 	"github.com/free5gc/openapi/models"
 	Nnssf_NSSelection "github.com/free5gc/openapi/nssf/NSSelection"
 	sbi_metrics "github.com/free5gc/util/metrics/sbi"
+
+	"tycustom.local/autoscaler/agent/lb" // [LB 1219]
 )
 
 type nssfService struct {
@@ -47,7 +49,13 @@ func (s *nssfService) NSSelectionGetForRegistration(ue *amf_context.AmfUe, reque
 	*models.ProblemDetails, error,
 ) {
 	defer ue.WorkerTrace.Track("NSSF_ns-selection-registration")() // T3 entry / T6 return
-	client := s.getNSSelectionClient(ue.NssfUri)
+	// [LB 1219] plan 7.3: the NSSF keeps no UE state, so with LB it is chosen from
+	// the table for every request (never the 20-minute discovery cache, R3).
+	nssfUri := ue.NssfUri
+	if a := ue.LBPickNSSF(); a != "" {
+		nssfUri = lb.APIRoot(a)
+	}
+	client := s.getNSSelectionClient(nssfUri)
 	if client == nil {
 		return nil, openapi.ReportError("nssf not found")
 	}
@@ -58,6 +66,7 @@ func (s *nssfService) NSSelectionGetForRegistration(ue *amf_context.AmfUe, reque
 	if err != nil {
 		return nil, err
 	}
+	ctx = ue.LBCtx(ctx, "NSSF") // [LB 1219] x-ty-* headers, plan 7.3
 	sliceInfo := models.SliceInfoForRegistration{
 		SubscribedNssai: ue.SubscribedNssai,
 	}
@@ -113,7 +122,13 @@ func (s *nssfService) NSSelectionGetForRegistration(ue *amf_context.AmfUe, reque
 func (s *nssfService) NSSelectionGetForPduSession(ue *amf_context.AmfUe, snssai models.Snssai) (
 	*models.AuthorizedNetworkSliceInfo, *models.ProblemDetails, error,
 ) {
-	client := s.getNSSelectionClient(ue.NssfUri)
+	// [LB 1219] plan 7.3: the NSSF keeps no UE state, so with LB it is chosen from
+	// the table for every request (never the 20-minute discovery cache, R3).
+	nssfUri := ue.NssfUri
+	if a := ue.LBPickNSSF(); a != "" {
+		nssfUri = lb.APIRoot(a)
+	}
+	client := s.getNSSelectionClient(nssfUri)
 	if client == nil {
 		return nil, nil, openapi.ReportError("nssf not found")
 	}
@@ -138,6 +153,7 @@ func (s *nssfService) NSSelectionGetForPduSession(ue *amf_context.AmfUe, snssai 
 	if err != nil {
 		return nil, nil, err
 	}
+	ctx = ue.LBCtx(ctx, "NSSF") // [LB 1219] x-ty-* headers, plan 7.3
 	res, localErr := client.NetworkSliceInformationDocumentApi.NSSelectionGet(ctx, &paramOpt)
 
 	if localErr == nil {

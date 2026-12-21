@@ -14,7 +14,8 @@ import (
 // instance per NF, http_conn.initial connections, gomaxprocs.initial, and
 // [GCT 1218] no gctuner (GOGC at its start value; without a forced GC, that is
 // force_gctuner_gc_1218.sh). It works in observe mode too, because somebody
-// asked for it.
+// asked for it. [LB 1219] So does mode off with lb.enabled. The gateway is
+// left alone: it is never commanded.
 
 type resetReport struct {
 	OK    bool       `json:"ok"`
@@ -32,7 +33,7 @@ type resetRow struct {
 
 // beginReset stops all decisions and starts the work in the background.
 func (c *controller) beginReset(ctx context.Context, reply chan resetReport) {
-	if c.resetting || c.op != nil || c.gc.resetting {
+	if c.resetting || c.op != nil || c.gc.resetting || len(c.lb.drains) > 0 { // [LB 1219] a drain is a removal too
 		reply <- resetReport{Error: "an instance is being added or removed, or another reset (or gctuner reset) is running; try again in a moment"}
 		return
 	}
@@ -45,7 +46,7 @@ func (c *controller) beginReset(ctx context.Context, reply chan resetReport) {
 }
 
 // endReset forgets everything learned before the reset and lets decisions run
-// again.
+// again. [LB 1219] Not the SMF indexes: one is never given twice in a run.
 func (c *controller) endReset(rep resetReport) {
 	c.instances = map[string]*instance{}
 	for _, nf := range nfNames {
@@ -78,6 +79,9 @@ func (c *controller) reset(ctx context.Context) resetReport {
 	}
 	var bad []string
 	for _, p := range s.Pods {
+		if !tunable(p.NF) {
+			continue // [LB 1219] the gateway
+		}
 		row, err := c.resetInstance(ctx, p)
 		if err != nil {
 			bad = append(bad, fmt.Sprintf("%s: %v", p.Name, err))
@@ -92,10 +96,11 @@ func (c *controller) reset(ctx context.Context) resetReport {
 }
 
 // removeExtraInstances scales every NF down to one instance, newest pods first,
-// so the one that was there at the start stays.
+// so the one that was there at the start stays. [LB 1219] At once also with LB,
+// no drain: a reset runs without load.
 func (c *controller) removeExtraInstances(ctx context.Context, s *snapshot) error {
 	for nf, n := range s.Replicas {
-		if n <= 1 {
+		if n <= 1 || !tunable(nf) {
 			continue
 		}
 		pods := slices.DeleteFunc(slices.Clone(s.Pods), func(p pod) bool { return p.NF != nf })
@@ -128,6 +133,9 @@ func (c *controller) waitForSinglePods(ctx context.Context) (*snapshot, error) {
 		}
 		count, waiting := map[string]int{}, []string{}
 		for _, p := range s.Pods {
+			if !tunable(p.NF) {
+				continue // [LB 1219] the gateway is not reset, nor waited for
+			}
 			count[p.NF]++
 			if count[p.NF] > 1 || !p.Ready {
 				waiting = append(waiting, p.Name)

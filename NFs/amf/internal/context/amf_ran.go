@@ -29,6 +29,9 @@ type AmfRan struct {
 	AnType     models.AccessType
 	/* socket Connect*/
 	Conn net.Conn
+	// GnbID is the N2 gateway's number of this gNB; 0 = connected directly.
+	// Messages to it are framed for the gateway (ngap/message/send.go). [LB 1219]
+	GnbID uint32
 	/* Supported TA List */
 	SupportedTAList []SupportedTAI
 
@@ -52,7 +55,7 @@ func NewSupportedTAI() (tai SupportedTAI) {
 func (ran *AmfRan) Remove() {
 	ran.Log.Infof("Remove RAN Context[ID: %+v]", ran.RanID())
 	ran.RemoveAllRanUe(true)
-	GetSelf().DeleteAmfRan(ran.Conn)
+	GetSelf().DeleteAmfRan(ran) // [LB 1219] by (conn, gNB number)
 }
 
 func (ran *AmfRan) NewRanUe(ranUeNgapID int64) (*RanUe, error) {
