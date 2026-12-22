@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -79,6 +80,75 @@ func TestPick(t *testing.T) {
 	SetView(View{Enabled: true, Seq: 0, Instances: nil}) // seq 0 is always taken
 	if _, ok := Pick("UDM"); ok {
 		t.Fatal("old table still used")
+	}
+}
+
+// [LB 1221] lb.pick round_robin: every usable instance in turn, whatever its CPU.
+func TestPickRoundRobin(t *testing.T) {
+	picks := func(nf string, n int) map[string]int {
+		got := map[string]int{}
+		for range n {
+			if in, ok := Pick(nf); ok {
+				got[in.Addr]++
+			}
+		}
+		return got
+	}
+	v := View{Enabled: true, Pick: PickRoundRobin, Instances: []Instance{
+		{NF: "UDM", Addr: "a:1", Ready: true, CPU: 9},
+		{NF: "UDM", Addr: "b:1", Ready: true},
+		{NF: "UDM", Addr: "c:1", Ready: true, Retiring: true},
+		{NF: "UDR", Addr: "e:1", Ready: true},
+		{NF: "UDM", Addr: "d:1", Ready: true, CPU: 1},
+	}}
+	SetView(v)
+	if got := picks("UDM", 300); len(got) != 3 || got["a:1"] != 100 || got["b:1"] != 100 || got["d:1"] != 100 {
+		t.Fatalf("300 picks: %v", got)
+	}
+	// Choices of another NF in between do not disturb the turns.
+	last := ""
+	for range 9 {
+		in, _ := Pick("UDM")
+		Pick("UDR")
+		if in.Addr == last {
+			t.Fatalf("%s twice in a row", last)
+		}
+		last = in.Addr
+	}
+	MarkDown("a:1")
+	if got := picks("UDM", 100); got["b:1"] != 50 || got["d:1"] != 50 {
+		t.Fatalf("after mark down: %v", got)
+	}
+	if got := picks("PCF", 3); len(got) != 0 {
+		t.Fatalf("picked an NF that is not in the table: %v", got)
+	}
+
+	// An NF this process calls: only warmed-up instances take turns, all if none is.
+	warmConf.Store(&warmCfg{c: &http.Client{}, callees: map[string]bool{"UDM": true}})
+	defer func() { warmConf.Store(nil); warmState.Clear() }()
+	mark := func(addr string, state int32) {
+		s := &atomic.Int32{}
+		s.Store(state)
+		warmState.Store(addr, s)
+	}
+	for _, a := range []string{"a:1", "b:1", "c:1", "d:1"} {
+		mark(a, warming)
+	}
+	SetView(v)
+	if got := picks("UDM", 30); len(got) != 3 {
+		t.Fatalf("none warm: %v", got)
+	}
+	mark("b:1", warmed)
+	mark("d:1", warmed)
+	if got := picks("UDM", 30); got["b:1"] != 15 || got["d:1"] != 15 {
+		t.Fatalf("two warm: %v", got)
+	}
+
+	// Without the field, from an older controller: the lowest CPU.
+	v.Pick = ""
+	SetView(v)
+	if got := picks("UDM", 10); got["b:1"] != 10 {
+		t.Fatalf("no lb.pick: %v", got)
 	}
 }
 

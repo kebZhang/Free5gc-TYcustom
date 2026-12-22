@@ -10,7 +10,8 @@ package main
 //
 // With lb.enabled false none of this runs and the controller does what it did
 // before. With lb.enabled true it also runs in mode off, and then does only the
-// first two (plan E7).
+// first two (plan E7) and [LB 1221] keeps the initial values and the initial
+// number of instances (initial.go).
 
 import (
 	"context"
@@ -53,6 +54,8 @@ type lbInstance struct {
 type lbView struct {
 	Enabled bool  `json:"enabled"`
 	Seq     int64 `json:"seq"` // grows with every push, also over a restart of the controller
+	// Pick is lb.pick: how the gateway and the AMFs choose an instance. [LB 1221]
+	Pick string `json:"pick,omitempty"`
 	// SMFMax is lb.smf_max_instances: each SMF cuts every UE IP pool into this
 	// many shares and takes the share of its index (plan 14.2 S6).
 	SMFMax    int          `json:"smf_max,omitempty"`
@@ -72,8 +75,9 @@ type lbState struct {
 	failSkipped  atomic.Int64 // pushes with failures since then that were not logged
 }
 
-// pushOnly is mode off, which config.check allows only with lb.enabled: read,
-// push the table and assign SMF indexes, nothing else (plan E7, 10.2).
+// pushOnly is mode off, which config.check allows only with lb.enabled: the load
+// balancer without the autoscaler. Push the table and assign SMF indexes (plan
+// E7, 10.2), [LB 1221] keep the initial values and instances; no rule runs.
 func (c *controller) pushOnly() bool { return c.cfg.Mode == "off" }
 
 // pushRounds is how many rounds lie between two pushes of the table.
@@ -82,6 +86,20 @@ func (c *controller) pushRounds() int { return c.cfg.LB.PushIntervalMs / c.cfg.S
 // takeLB remembers what a successful reading says for the table.
 func (in *instance) takeLB(m *agentMetrics) {
 	in.lbOK, in.fails, in.lbReady, in.lbIndex = true, 0, m.LBReady, m.LBIndex
+}
+
+// missing says why this instance cannot take UEs yet; empty if it can. An agent
+// built before 12-19 does not report lb_ready: it counts as ready. [LB 1221]
+func (in *instance) missing() string {
+	switch {
+	case !in.Ready:
+		return "the pod is not ready"
+	case !in.lbOK:
+		return "its agent does not answer"
+	case in.lbReady != nil && !*in.lbReady:
+		return "not ready for LB (no instance table yet; SMF: no index or no PFCP association)"
+	}
+	return ""
 }
 
 // olderFirst orders instances by age, then name, as c.of does.
@@ -127,12 +145,11 @@ func (c *controller) buildView() lbView {
 		}
 		return olderFirst(a, b)
 	})
-	v := lbView{Enabled: cfg.Enabled, Seq: c.nextID(), SMFMax: cfg.SMFMaxInstances, Instances: make([]lbInstance, 0, len(list))}
+	v := lbView{Enabled: cfg.Enabled, Seq: c.nextID(), Pick: cfg.Pick, SMFMax: cfg.SMFMaxInstances, Instances: make([]lbInstance, 0, len(list))}
 	for _, in := range list {
 		row := lbInstance{
 			NF: in.NF, Pod: in.Name, Addr: net.JoinHostPort(in.IP, strconv.Itoa(cfg.SBIPort)), Index: -1,
-			// An agent built before 12-19 does not report lb_ready: it counts as ready.
-			Ready:    in.Ready && in.lbOK && (in.lbReady == nil || *in.lbReady),
+			Ready:    in.missing() == "",
 			Retiring: in.leaving,
 			Down:     !in.Ready || in.fails >= cfg.DownAfterFailures,
 			// Cores used, not divided by GOMAXPROCS (plan D11). A pod being drained
@@ -379,8 +396,7 @@ func (c *controller) followDrains(ctx context.Context) {
 				dr.step = drainWaiting
 				continue
 			}
-			svc := c.services[dr.nf]
-			svc.replicas, svc.expect, svc.expectUntil = dr.to, dr.to, now.Add(5*time.Second)
+			c.services[dr.nf].changed(dr.to, now)
 			dr.step, dr.deletedAt = drainDeleted, now
 		case drainWaiting:
 			wait := time.Duration(c.cfg.LB.DrainTimeoutS * float64(time.Second))

@@ -22,7 +22,7 @@ import (
 func main() {
 	cfgPath := flag.String("config", "/etc/autoscaler/autoscaler.yaml", "config file")
 	namespace := flag.String("namespace", "free5gc", "namespace of the NFs")
-	listen := flag.String("listen", "127.0.0.1:7071", "address for POST /reset and POST /gctuner/reset, only meant for this pod")
+	listen := flag.String("listen", "127.0.0.1:7071", "address for GET /status, POST /reset and POST /gctuner/reset, only meant for this pod")
 	check := flag.Bool("check", false, "only check the config file and the table, then exit")
 	flag.Parse()
 
@@ -63,14 +63,15 @@ func main() {
 	c.gc.memTotal = memTotal
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /reset", c.serveReset)
+	mux.HandleFunc("GET /status", c.serveStatus)          // [LB 1221] apply_config.sh, reset_autoscaler.sh
 	mux.HandleFunc("POST /gctuner/reset", c.serveGCReset) // [GCT 1218] ~/force_gctuner_gc_1218.sh
 	go func() { log.Fatal(http.ListenAndServe(*listen, mux)) }()
 
 	log.Printf("started: mode=%s, window %d ms, gctuner=%v (node memory %d MiB, NF budgets %d MiB), lb=%v, logs in %s",
 		cfg.Mode, cfg.Sampling.IntervalMs, cfg.GCTuner.Enabled, memTotal>>20, cfg.GCTuner.Total(memTotal)>>20, cfg.LB.Enabled, cfg.Log.Dir)
 	if cfg.LB.Enabled { // [LB 1219]
-		log.Printf("lb: instance table every %d ms to every NF and the gateway; scale-in deletes a pod %gs after marking it retiring",
-			cfg.LB.PushIntervalMs, cfg.LB.DrainTimeoutS)
+		log.Printf("lb: instance table every %d ms to every NF and the gateway; new UEs by %s; instance.initial %v; scale-in deletes a pod %gs after marking it retiring",
+			cfg.LB.PushIntervalMs, cfg.LB.Pick, cfg.Instance.Initial, cfg.LB.DrainTimeoutS)
 	}
 	c.run(ctx)
 	decisions.flush()

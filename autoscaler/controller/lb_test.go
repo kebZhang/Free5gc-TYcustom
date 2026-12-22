@@ -173,7 +173,7 @@ func TestLBConfig(t *testing.T) {
 	if err != nil || c.LB.Enabled || c.LB != defaultLB() {
 		t.Fatalf("shipped file: %v, %+v", err, c.LB)
 	}
-	if d := defaultLB(); d.PushIntervalMs != 1000 || d.SBIPort != 8000 || d.NGAPPort != 38412 || d.DownAfterFailures != 3 || d.DrainTimeoutS != 5 || d.SMFMaxInstances != 4 {
+	if d := defaultLB(); d.Pick != "cpu" || d.PushIntervalMs != 1000 || d.SBIPort != 8000 || d.NGAPPort != 38412 || d.DownAfterFailures != 3 || d.DrainTimeoutS != 5 || d.SMFMaxInstances != 4 {
 		t.Errorf("defaults: %+v", d)
 	}
 	// A file without the section (older than 12-19) still loads, with the defaults.
@@ -203,6 +203,8 @@ func TestLBConfig(t *testing.T) {
 		{true, "drain_timeout_s: 5 ", "drain_timeout_s: -1 ", "drain_timeout_s"},
 		{true, "smf_max_instances: 4", "smf_max_instances: 0", "smf_max_instances"},
 		{true, "smf_max_instances: 4", "smf_max_instances: 257", "smf_max_instances"},
+		{true, "pick: cpu ", "pick: round_robin ", ""}, // [LB 1221]
+		{true, "pick: cpu ", "pick: rr ", "lb.pick"},
 		{false, "sbi_port: 8000", "sbi_prot: 8000", "sbi_prot"}, // unknown names are errors
 		{false, "mode: act", "mode: off", "mode"},               // off without LB: apply_config.sh stops the controller
 		{true, "mode: act", "mode: off", ""},                    // off with LB: push only
@@ -277,7 +279,7 @@ func TestLBTable(t *testing.T) {
 
 	w.rounds(1)
 	v := gw.wait(t, 1) // the gateway gets the table too, round 1 already
-	if !v.Enabled || v.Seq == 0 || v.SMFMax != 4 || len(v.Instances) != 4 {
+	if !v.Enabled || v.Seq == 0 || v.Pick != "cpu" || v.SMFMax != 4 || len(v.Instances) != 4 {
 		t.Fatalf("first table: %+v", v)
 	}
 	want := []lbInstance{
@@ -596,20 +598,21 @@ func TestLBGatewayNeverCommanded(t *testing.T) {
 	t.Fatal("the reset never finished")
 }
 
-// Mode off with LB: read, push, give SMF indexes; nothing else.
+// Mode off with LB: read, push, give SMF indexes and [LB 1221] the initial
+// values, once; nothing else.
 func TestLBModeOffOnlyPushes(t *testing.T) {
 	w := lbWorld(t, func(c *config) { c.Mode = "off"; c.GCTuner.Enabled = true })
 	amf, _, _ := w.addLB("AMF")
 	amf.withGC(100, "")
-	amf.set(func(m *agentMetrics) { m.LastDecision.ID = 0 }) // would get its initial command
+	amf.set(func(m *agentMetrics) { m.LastDecision.ID = 0 })
 	udm, _, _ := w.addLB("UDM")
 	udr, _, _ := w.addLB("UDR")
 	_, gw, _ := w.addLB("SMF")
 	amf.regs, amf.regMs, udr.schedWait, udr.reqs, udm.waitUs[udrHost] = 140, 60, 9, 1600, 50
 	w.rounds(25)
 	for _, f := range []*fakeNF{amf, udm, udr} {
-		if _, _, n := f.get(); n != 0 {
-			t.Errorf("%s got %d commands", f.m.NF, n)
+		if _, _, n := f.get(); n != 1 {
+			t.Errorf("%s got %d commands, want only the initial one", f.m.NF, n)
 		}
 	}
 	if s := w.summary(); s != "SMF:smf_index:0->0" {

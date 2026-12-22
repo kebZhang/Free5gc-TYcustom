@@ -13,9 +13,10 @@
 #   off     = not used. No controller runs: the NFs measure nothing for it, nothing
 #             is decided, nothing is logged. What it had changed is set back to
 #             "initial" first, so switch off only without load.
-#             [LB 1219] With lb.enabled: true (end of this file) the controller runs in mode off
-#             too, but only reads the instances, pushes the instance table and gives the SMFs their
-#             indexes: no command, no tuning, no instance change, no gctuner.
+#             [LB 1221] With lb.enabled: true (end of this file) mode off is the load balancer ON ITS
+#             OWN: the controller runs too, but decides nothing. It keeps every NF at instance.initial
+#             instances, gives every NF process http_conn.initial and gomaxprocs.initial once, pushes the
+#             instance table and gives the SMFs their indexes. No tuning, no scaling, no gctuner.
 #   observe = measure, decide and log, but change nothing
 #   act     = measure, decide and log, and carry the decisions out (the default)
 mode: act
@@ -45,6 +46,12 @@ gomaxprocs:                    # plan section 6.3
 
 instance:                      # plan sections 6.4 and 6.5
   enabled: true
+  initial: {default: 1}        # [LB 1221] instances of every NF at the start; per NF e.g. {default: 1, AMF: 2, UDM: 2, UDR: 2}
+                               # mode off (with lb.enabled): exactly this many, all the time
+                               # mode act: scale-in never goes below it. observe: not applied, like the other "initial"s,
+                               # until ~/reset_autoscaler.sh, which goes back to it in every mode
+                               # above 1 needs lb.enabled; NRF: only 1; SMF: at most lb.smf_max_instances;
+                               # in observe and act at most "max"
   max: 2                       # instances per NF
   allow:                       # false = this NF is never scaled, only reported
     {AMF: true, AUSF: true, UDM: true, UDR: true, PCF: true,
@@ -92,8 +99,13 @@ lb:
   enabled: false               # THE SWITCH of the load balancer (N2 gateway + one NF instance chain per UE), one for
                                # the controller, every NF and the gateway. true = the controller pushes the instance
                                # table to every NF and the gateway, gives the SMFs their indexes and scales in in two
-                               # steps (retiring, then deleted); it then runs in mode off too (push only).
+                               # steps (retiring, then deleted). For the LB without the autoscaler: this true, mode off,
+                               # and the number of instances in instance.initial [LB 1221].
                                # Switch only between two runs, and restart the NFs when you do (plan R14).
+  pick: cpu                    # [LB 1221] which instance a new UE gets, in the gateway (AMF) and in the AMFs (all others):
+                               #   cpu         = the one that used the least CPU in the last push period. All new UEs
+                               #                 between two pushes go to the same one
+                               #   round_robin = each in turn, so every instance gets the same number of new UEs
   push_interval_ms: 1000       # push the instance table this often; a multiple of sampling.interval_ms
   sbi_port: 8000               # SBI port of the NFs: a row's address is pod IP:this
   ngap_port: 38412             # NGAP (SCTP) port of the AMFs, for the gateway

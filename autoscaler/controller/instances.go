@@ -25,6 +25,15 @@ type service struct {
 
 	expect      int // set by this controller, not yet seen in the cluster list
 	expectUntil time.Time
+
+	// [LB 1221] keepInitial (initial.go)
+	setting  chan error // result of the change to instance.initial on its way; nil = none
+	setAfter time.Time  // no other such change before this
+}
+
+// changed notes that this controller has just set the replicas to n.
+func (s *service) changed(n int, now time.Time) {
+	s.replicas, s.expect, s.expectUntil = n, n, now.Add(5*time.Second)
 }
 
 // observe takes in the number of replicas the cluster reports. The list is up to
@@ -134,6 +143,9 @@ func (c *controller) decideScaleIn(ctx context.Context) bool {
 		if c.draining(nf) {
 			s.Complete = false // [LB 1219] one drain per NF at a time (plan 10.4)
 		}
+		if c.starting(nf) || svc.replicas <= c.initial(nf) {
+			s.Complete = false // [LB 1221] never fewer than instance.initial
+		}
 		sinceScaleOut := 24 * time.Hour
 		if !svc.lastScaleOut.IsZero() {
 			sinceScaleOut = now.Sub(svc.lastScaleOut)
@@ -160,8 +172,9 @@ func (c *controller) decideScaleOut(ctx context.Context) {
 		if len(c.of(nf)) > 0 {
 			s := c.serviceWindow(nf)
 			// [LB 1219] An NF with a pod being drained is not judged: its
-			// replicas would change twice at once. The other NFs are.
-			s.Complete = s.Complete && !c.draining(nf)
+			// replicas would change twice at once. The other NFs are. [LB 1221] The
+			// same while its first instances are still coming up.
+			s.Complete = s.Complete && !c.draining(nf) && !c.starting(nf)
 			services = append(services, s)
 		}
 	}
@@ -237,7 +250,7 @@ func (c *controller) startScaleOut(ctx context.Context, v policy.Verdict) {
 func (c *controller) startScaleIn(ctx context.Context, victim *instance, reason string) {
 	from := c.services[victim.NF].replicas
 	d := decision{ID: c.nextID(), Round: c.n, NF: victim.NF, Pod: victim.Name, Type: "scale_in", From: from, To: from - 1, Reason: reason, TDecide: stamp(c.now())}
-	if c.cfg.Mode != "act" {
+	if c.cfg.Mode == "observe" { // [LB 1221] mode off removes what is above instance.initial
 		d.Result = "observe"
 		c.decisions.write(d)
 		return
@@ -307,7 +320,7 @@ func (c *controller) opFinished() bool {
 				return c.endOp()
 			}
 			op.sent = true
-			svc.replicas, svc.expect, svc.expectUntil = op.to, op.to, c.now().Add(5*time.Second)
+			svc.changed(op.to, c.now())
 			if op.victim == "" {
 				svc.lastScaleOut = c.now()
 			}

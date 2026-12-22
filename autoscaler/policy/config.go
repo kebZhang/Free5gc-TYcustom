@@ -45,6 +45,7 @@ type ProcConfig struct {
 // InstanceConfig is the instance section of the config file.
 type InstanceConfig struct {
 	Enabled            bool               `yaml:"enabled"`
+	Initial            PerNF              `yaml:"initial"` // [LB 1221] instances at the start; no rule goes below it
 	Max                int                `yaml:"max"`
 	Allow              map[string]bool    `yaml:"allow"`
 	SchedWaitThreshold PerNF              `yaml:"sched_wait_threshold"`

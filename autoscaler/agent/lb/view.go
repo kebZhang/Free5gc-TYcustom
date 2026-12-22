@@ -27,6 +27,9 @@ type Instance struct {
 type View struct {
 	Enabled bool  `json:"enabled"` // lb.enabled of autoscaler.yaml
 	Seq     int64 `json:"seq"`     // grows with every push
+	// Pick is lb.pick: how an instance is chosen for a new UE. PickRoundRobin, or
+	// anything else (also "", from an older controller) for the lowest CPU. [LB 1221]
+	Pick string `json:"pick,omitempty"`
 	// SMFMax is lb.smf_max_instances: the number of shares each UE IP pool is
 	// cut into; SMF number i uses share i (plan 14.2 S6). 0 = not sent.
 	SMFMax    int        `json:"smf_max,omitempty"`
@@ -148,9 +151,25 @@ func hdrValue(addr string) []string {
 	return []string{addr}
 }
 
+// PickRoundRobin is the value of lb.pick (View.Pick) for taking turns. [LB 1221]
+const PickRoundRobin = "round_robin"
+
+var turns sync.Map // NF -> *atomic.Uint64: round-robin choices made by this process
+
+// Turn returns 0, 1, 2, ... for the successive round-robin choices of an nf
+// instance in this process. The chooser takes candidate Turn(nf) % candidates.
+func Turn(nf string) uint64 {
+	n, ok := turns.Load(nf)
+	if !ok {
+		n, _ = turns.LoadOrStore(nf, new(atomic.Uint64))
+	}
+	return n.(*atomic.Uint64).Add(1) - 1
+}
+
 // Pick chooses an instance of nf for a new UE: among the rows that are ready,
 // not retiring, not down and not marked down here, the one with the lowest CPU;
-// a tie goes to the first in table order (plan E2, E11). For an NF this process
+// a tie goes to the first in table order (plan E2, E11). [LB 1221] With lb.pick
+// round_robin they take turns instead, in table order. For an NF this process
 // calls itself, an instance whose connection is already warmed up is preferred
 // (plan 7.1); only when none is warm does an unwarmed one count.
 // false: no usable instance. The AMF may discover an instance through the NRF
@@ -161,6 +180,8 @@ func Pick(nf string) (Instance, bool) {
 		return Instance{}, false
 	}
 	best, bestWarm, found := -1, false, false
+	var buf [16]int
+	turn := buf[:0] // the instances that take turns: all warm ones, or all if none is warm
 	for _, i := range v.byNF[nf] {
 		in := &v.Instances[i]
 		if !in.Ready || in.Retiring || in.Down || in.Addr == "" {
@@ -170,10 +191,22 @@ func Pick(nf string) (Instance, bool) {
 			continue
 		}
 		warm := warmedFor(nf, in.Addr)
+		if v.Pick == PickRoundRobin {
+			if warm && !bestWarm {
+				turn, bestWarm = turn[:0], true
+			}
+			if warm == bestWarm {
+				turn = append(turn, i)
+			}
+			continue
+		}
 		switch {
 		case !found, warm && !bestWarm, warm == bestWarm && in.CPU < v.Instances[best].CPU:
 			best, bestWarm, found = i, warm, true
 		}
+	}
+	if len(turn) > 0 {
+		best, found = turn[Turn(nf)%uint64(len(turn))], true
 	}
 	if !found {
 		return Instance{}, false

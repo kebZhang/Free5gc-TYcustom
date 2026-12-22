@@ -183,8 +183,9 @@ func (g *Gateway) broadcast(gn *gnb, proc uint8, frame []byte, r *rec) {
 // pickNew chooses the AMF for a new UE of gNB gnbNum (plan 5.5, E11): among the
 // AMF rows of the newest instance table that are Ready, not Retiring and not
 // Down, whose association is handshaked, has set up this gNB and is not
-// exiting, the lowest CPU; a tie goes to the first row. No lock: the table and
-// the address map are atomic snapshots (P5).
+// exiting, the lowest CPU; a tie goes to the first row. [LB 1221] With lb.pick
+// round_robin these AMFs take turns instead, in table order. No lock: the table
+// and the address map are atomic snapshots (P5).
 func (g *Gateway) pickNew(gnbNum uint32) *amfConn {
 	v := lb.Current()
 	if v == nil {
@@ -193,6 +194,8 @@ func (g *Gateway) pickNew(gnbNum uint32) *amfConn {
 	conns := *g.byAddr.Load()
 	var best *amfConn
 	var bestCPU float64
+	var buf [16]*amfConn
+	turn := buf[:0] // the AMFs that take turns
 	for i := range v.Instances {
 		in := &v.Instances[i]
 		if in.NF != "AMF" || !in.Ready || in.Retiring || in.Down {
@@ -202,9 +205,16 @@ func (g *Gateway) pickNew(gnbNum uint32) *amfConn {
 		if a == nil || !a.takesNewUE(gnbNum) {
 			continue
 		}
+		if v.Pick == lb.PickRoundRobin {
+			turn = append(turn, a)
+			continue
+		}
 		if best == nil || in.CPU < bestCPU {
 			best, bestCPU = a, in.CPU
 		}
+	}
+	if len(turn) > 0 {
+		best = turn[lb.Turn("AMF")%uint64(len(turn))]
 	}
 	return best
 }

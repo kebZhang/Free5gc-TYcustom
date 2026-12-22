@@ -57,6 +57,7 @@ type config struct {
 // lbConfig is the lb section (plan 10.1). [LB 1219]
 type lbConfig struct {
 	Enabled           bool    `yaml:"enabled"`
+	Pick              string  `yaml:"pick"` // [LB 1221] pickCPU or pickRoundRobin
 	PushIntervalMs    int     `yaml:"push_interval_ms"`
 	SBIPort           int     `yaml:"sbi_port"`
 	NGAPPort          int     `yaml:"ngap_port"`
@@ -65,10 +66,16 @@ type lbConfig struct {
 	SMFMaxInstances   int     `yaml:"smf_max_instances"`
 }
 
+// Values of lb.pick, the same as in autoscaler/agent/lb/view.go. [LB 1221]
+const (
+	pickCPU        = "cpu"
+	pickRoundRobin = "round_robin"
+)
+
 // defaultLB is what a key left out of the lb section, or the whole section left
 // out (an older file), means. [LB 1219]
 func defaultLB() lbConfig {
-	return lbConfig{PushIntervalMs: 1000, SBIPort: 8000, NGAPPort: 38412, DownAfterFailures: 3, DrainTimeoutS: 5, SMFMaxInstances: 4}
+	return lbConfig{Pick: pickCPU, PushIntervalMs: 1000, SBIPort: 8000, NGAPPort: 38412, DownAfterFailures: 3, DrainTimeoutS: 5, SMFMaxInstances: 4}
 }
 
 // loadConfig reads the config file and the table it names (relative to it).
@@ -78,7 +85,8 @@ func loadConfig(path string) (*config, *policy.Table, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	c := &config{LB: defaultLB()} // [LB 1219] keys the file leaves out keep these
+	c := &config{LB: defaultLB()}                   // [LB 1219] keys the file leaves out keep these
+	c.Instance.Initial = policy.PerNF{"default": 1} // [LB 1221] a file without instance.initial means 1
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
@@ -124,8 +132,8 @@ func (c *config) check(table *policy.Table) error {
 	}
 	// "off" never gets here: apply_config.sh stops the controller instead.
 	// [LB 1219] Except with lb.enabled: then the controller has to run anyway and
-	// in mode off only reads, pushes the instance table and assigns SMF indexes
-	// (plan E7, 10.2).
+	// in mode off only pushes the instance table, assigns SMF indexes (plan E7,
+	// 10.2) and [LB 1221] keeps the "initial" values (initial.go).
 	need(c.Mode == "act" || c.Mode == "observe" || c.Mode == "off" && c.LB.Enabled,
 		"mode must be off, observe or act; the controller cannot run with %q (off only with lb.enabled)", c.Mode)
 	s := c.Sampling
@@ -160,6 +168,21 @@ func (c *config) check(table *policy.Table) error {
 
 	i := c.Instance
 	need(i.Max >= 1, "instance.max must be at least 1")
+	// [LB 1221]
+	perNF("instance.initial", i.Initial, 1)
+	for nf, v := range i.Initial {
+		need(v == float64(int(v)), "instance.initial: %s=%v is not a whole number", nf, v)
+	}
+	for _, nf := range nfNames {
+		n := int(i.Initial.Get(nf))
+		if n <= 1 {
+			continue
+		}
+		need(nf != "NRF", "instance.initial: there can be only one NRF, not %d (with a default above 1, add NRF: 1)", n)
+		need(c.LB.Enabled, "instance.initial: %s=%d needs lb.enabled: without it the requests of one UE can reach different instances", nf, n)
+		need(nf != "SMF" || n <= c.LB.SMFMaxInstances, "instance.initial: SMF=%d is above lb.smf_max_instances=%d", n, c.LB.SMFMaxInstances)
+		need(c.Mode == "off" || n <= i.Max, "instance.initial: %s=%d is above instance.max=%d", nf, n, i.Max)
+	}
 	for nf := range i.Allow {
 		need(slices.Contains(nfNames, nf), "instance.allow: unknown NF %q", nf)
 	}
@@ -187,6 +210,7 @@ func (c *config) check(table *policy.Table) error {
 	if l := c.LB; l.Enabled {
 		need(s.IntervalMs > 0 && l.PushIntervalMs >= s.IntervalMs && l.PushIntervalMs%s.IntervalMs == 0,
 			"lb.push_interval_ms must be a multiple of sampling.interval_ms")
+		need(l.Pick == pickCPU || l.Pick == pickRoundRobin, "lb.pick must be %s or %s, not %q", pickCPU, pickRoundRobin, l.Pick) // [LB 1221]
 		need(l.SBIPort > 0 && l.SBIPort < 65536, "lb.sbi_port is not a port")
 		need(l.NGAPPort > 0 && l.NGAPPort < 65536, "lb.ngap_port is not a port")
 		need(l.DownAfterFailures >= 1, "lb.down_after_failures must be at least 1")

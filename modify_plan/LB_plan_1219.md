@@ -449,9 +449,10 @@ lb:
   drain_timeout_s: 5         # E13：标 retiring 后等多久删 pod
   smf_max_instances: 4       # 第 14 节：SMF 编号上限，也是 UE IP 池切分的份数（第 3 节第 1 问）
 ```
+12-22 新增 `lb.pick` 和 `instance.initial`，见第 19 节。
 
 ### 10.2 推送实例表
-- **mode=off 也运行**：`lb.enabled` 为真时，[config.go:95](../autoscaler/controller/config.go#L95) 允许 mode=off，`apply_config.sh` 不再停掉 controller。mode=off 时只采样、推表、分配 SMF 编号，不发调参命令，跳过各个 decide 函数。
+- **mode=off 也运行**：`lb.enabled` 为真时，[config.go:95](../autoscaler/controller/config.go#L95) 允许 mode=off，`apply_config.sh` 不再停掉 controller。mode=off 时只采样、推表、分配 SMF 编号，不发调参命令，跳过各个 decide 函数。（12-22 起 mode=off 还会保持初始 instance 数、给每个进程发一次初始值，见第 19 节。）
 - **建表**：每 `push_interval_ms` 从 `c.instances` 建一次：
   - NF、pod 名、`IP:sbi_port`（AMF 另加 `IP:ngap_port`）；
   - 就绪 = pod 就绪（[cluster.go:65](../autoscaler/controller/cluster.go#L65)）且最近一次拉取成功且 agent 报告的 `lb_ready` 为真；
@@ -735,3 +736,50 @@ lb:
 - `autoscaler/deploy/n2gw-deploy.yaml`：gateway 的 Deployment（`free5gc-n2gw`，镜像同 AMF，启动 `/free5gc/n2gw`，不设 CPU limit）和 SCTP Service。
 - `cloudlab/K8s/entry_free5gc.sh`：Service `free5gc-n2gw` 存在时，PacketRusher 连 gateway，否则连 AMF 的 Service。
 
+---
+
+## 19. LB 单独运行 + 每个 NF 的初始 instance 数（12-22）
+
+需求：初始化时能配置每个 NF 有几个 instance；autoscaler 不启动时，LB 能单独运行。代码标记 `[LB 1221]`。
+
+### 19.1 怎么用
+`~/autoscaler/autoscaler.yaml` 里改三处，再运行 `~/autoscaler/apply_config.sh`：
+```yaml
+mode: off                    # 不调参、不扩缩、不开 gctuner
+instance:
+  initial: {default: 1, AMF: 2, UDM: 2, UDR: 2}   # 每个 NF 几个 instance
+lb:
+  enabled: true
+  pick: round_robin          # 或 cpu
+```
+脚本会等到每个 instance 都能接 UE 才结束；等不到就报错，并列出还缺什么。每组实验前照常运行 `~/reset_autoscaler.sh`，它回到 `initial` 个 instance。
+
+"单独运行"时 controller 进程仍然在：各 NF 和 gateway 靠它推的实例表选 instance。
+
+### 19.2 `instance.initial`
+| 模式 | 行为 |
+|---|---|
+| off（且 `lb.enabled`） | 副本数始终等于 `initial`：少了就补，多了就先 retiring 再删；被别人改掉（如 helm upgrade 改回 1）也会自动改回来 |
+| act | 启动时补到 `initial`，缩容不低于它；再往上由扩容规则决定 |
+| observe | 不改副本数；只有 reset 会用到它 |
+
+启动时检查：整数且 ≥ 1；NRF 只能是 1；大于 1 必须开 LB；SMF 不超过 `lb.smf_max_instances`；act 和 observe 下不超过 `instance.max`。不写等于全部为 1。
+
+mode off 下，controller 还给每个 NF 进程发一次 `http_conn.initial` 和 `gomaxprocs.initial`，所以 GOMAXPROCS 以 yaml 为准，不是 helm 里的环境变量。
+
+### 19.3 `lb.pick`
+- `cpu`（默认）：选上一个推送周期里 CPU 用得最少的（E11，不变）。两次推送之间的新 UE 全部去同一个 instance（R1）。
+- `round_robin`：在可用的 instance 之间轮流。gateway 用它选 AMF，每个 AMF 用它选其他 NF；计数器在各自进程里，按 NF 分开。
+
+### 19.4 其他改动
+- controller 新增 `GET 127.0.0.1:7071/status`：core 是否齐全、缺什么、哪些 pod 多于 `initial`、SMF 编号。`apply_config.sh`、`reset_autoscaler.sh`、`deploy_shell/restart_free5gc.sh` 用它判断。
+- reset 的报告改成每个 instance 一行。
+- `lb.enabled` 从 true 改成 false 时，`apply_config.sh` 把各 NF 缩回 1 个：没有 LB 时，同一个 UE 的请求会落到不同 instance。
+- `apply_config.sh` 先检查配置再重启 NF（原来先重启）。
+- `deploy_shell/`：从 cloudlab/K8s 复制并改过的脚本，原脚本不动。日志收集脚本（E20）处理每类 NF 的所有 pod，合并后的每行末尾加 `"pod"` 字段，并收 N2GW_log、AMF_gw_log、LB_log。
+
+### 19.5 注意
+- 两个镜像要一起重编、一起换：`reset_autoscaler.sh` 在 NF 镜像里，新脚本需要新 controller 的 `/status`。
+- controller 运行时滚动重启 SMF 会用掉新编号；编号用完后新 SMF 一直不就绪，运行 `~/reset_autoscaler.sh` 从 0 重新编号。
+
+状态：单元测试通过，部署脚本用假的 kubectl 跑过；未上集群。

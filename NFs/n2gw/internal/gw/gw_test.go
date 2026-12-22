@@ -301,6 +301,58 @@ func TestUplinkRouting(t *testing.T) {
 	frame(t, f1.last(t), gn.num, 100005) // but its UEs still reach it
 }
 
+// [LB 1221] lb.pick round_robin: new UEs go to the usable AMFs in turn, whatever
+// their CPU; UEs that have an AMF still go to theirs. No allocation either (P5).
+func TestRoundRobin(t *testing.T) {
+	g := newGW(t)
+	view := lb.View{Enabled: true, Pick: lb.PickRoundRobin}
+	var fakes []*fakeConn
+	gn := g.addGNB(newFake("gnb"))
+	ul(t, g, gn, ngaptest.NGSetupRequest())
+	for i, addr := range []string{"10.0.0.1:38412", "10.0.0.2:38412", "10.0.0.3:38412"} {
+		a, f := addAMF(t, g, addr, uint32(i+1))
+		dl(g, a, gn.num, 0, ngaptest.NGSetupResponse())
+		f.keep = false
+		f.count.Store(0)
+		fakes = append(fakes, f)
+		view.Instances = append(view.Instances, lb.Instance{NF: "AMF", NGAPAddr: addr, Ready: true, CPU: float64(i)})
+	}
+	lb.SetView(view)
+	send := func(n int) (got [3]int64) {
+		t.Helper()
+		var before [3]int64
+		for i, f := range fakes {
+			before[i] = f.count.Load()
+		}
+		for ue := range n {
+			ul(t, g, gn, ngaptest.InitialUEMessage(int64(ue+1), 30, nil))
+		}
+		for i, f := range fakes {
+			got[i] = f.count.Load() - before[i]
+		}
+		return got
+	}
+	if got := send(30); got != [3]int64{10, 10, 10} {
+		t.Fatalf("30 new UEs: %v", got)
+	}
+	ul(t, g, gn, ngaptest.UplinkNASTransport(300005, 7))
+	if n := fakes[2].count.Load(); n != 11 {
+		t.Fatalf("AMF 3 got %d messages, want 10 and that of its own UE", n)
+	}
+	view.Instances[1].Retiring = true
+	lb.SetView(view)
+	if got := send(30); got != [3]int64{15, 0, 15} {
+		t.Fatalf("with AMF 2 retiring: %v", got)
+	}
+
+	b := ngaptest.Encode(ngaptest.InitialUEMessage(3, 40, nil))
+	msg := make([]byte, lb.FrameHdrLen+len(b))
+	copy(msg[lb.FrameHdrLen:], b)
+	if n := testing.AllocsPerRun(1000, func() { g.uplink(gn, msg, 1, 2, 0) }); n != 0 {
+		t.Errorf("%.1f allocations per new UE", n)
+	}
+}
+
 func TestReplayAndLateAMF(t *testing.T) {
 	g := newGW(t)
 	gc := newFake("gnb")

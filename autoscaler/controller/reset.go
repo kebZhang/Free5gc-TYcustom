@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// Reset brings the core back to the start of an experiment (section 5.7): one
-// instance per NF, http_conn.initial connections, gomaxprocs.initial, and
+// Reset brings the core back to the start of an experiment (section 5.7):
+// [LB 1221] instance.initial instances per NF (it was always one), added too
+// if there are fewer, http_conn.initial connections, gomaxprocs.initial, and
 // [GCT 1218] no gctuner (GOGC at its start value; without a forced GC, that is
 // force_gctuner_gc_1218.sh). It works in observe mode too, because somebody
 // asked for it. [LB 1219] So does mode off with lb.enabled. The gateway is
@@ -23,9 +24,11 @@ type resetReport struct {
 	NFs   []resetRow `json:"nfs"`
 }
 
+// resetRow is one instance. [LB 1221] An NF with several has one row for each.
 type resetRow struct {
 	NF         string         `json:"nf"`
-	Instances  int            `json:"instances"`
+	Pod        string         `json:"pod"`
+	Instances  int            `json:"instances"` // of this NF
 	GOMAXPROCS int            `json:"gomaxprocs"`
 	Conns      map[string]int `json:"http_conns"`
 	OK         bool           `json:"ok"`
@@ -68,15 +71,16 @@ func (c *controller) reset(ctx context.Context) resetReport {
 	rep := resetReport{}
 	s, err := c.cluster.snapshot(ctx)
 	if err == nil {
-		err = c.removeExtraInstances(ctx, s)
+		err = c.setInitialInstances(ctx, s)
 	}
 	if err == nil {
-		s, err = c.waitForSinglePods(ctx)
+		s, err = c.waitForInitialPods(ctx)
 	}
 	if err != nil {
 		rep.Error = err.Error()
 		return rep
 	}
+	c.latest.Store(s) // [LB 1221] the list from before the reset must not count after it
 	var bad []string
 	for _, p := range s.Pods {
 		if !tunable(p.NF) {
@@ -86,46 +90,52 @@ func (c *controller) reset(ctx context.Context) resetReport {
 		if err != nil {
 			bad = append(bad, fmt.Sprintf("%s: %v", p.Name, err))
 		} else if !row.OK {
-			bad = append(bad, p.NF+" did not take the initial values")
+			bad = append(bad, p.Name+" did not take the initial values")
 		}
 		rep.NFs = append(rep.NFs, row)
 	}
-	slices.SortFunc(rep.NFs, func(a, b resetRow) int { return slices.Index(nfNames, a.NF) - slices.Index(nfNames, b.NF) })
+	slices.SortFunc(rep.NFs, func(a, b resetRow) int {
+		if d := slices.Index(nfNames, a.NF) - slices.Index(nfNames, b.NF); d != 0 {
+			return d
+		}
+		return strings.Compare(a.Pod, b.Pod)
+	})
 	rep.OK, rep.Error = len(bad) == 0, strings.Join(bad, "; ")
 	return rep
 }
 
-// removeExtraInstances scales every NF down to one instance, newest pods first,
-// so the one that was there at the start stays. [LB 1219] At once also with LB,
-// no drain: a reset runs without load.
-func (c *controller) removeExtraInstances(ctx context.Context, s *snapshot) error {
+// setInitialInstances scales every NF to instance.initial, the newest pods go
+// first, so the ones that were there at the start stay. [LB 1219] At once also
+// with LB, no drain: a reset runs without load.
+func (c *controller) setInitialInstances(ctx context.Context, s *snapshot) error {
 	for nf, n := range s.Replicas {
-		if n <= 1 || !tunable(nf) {
+		want := c.initial(nf)
+		if n == 0 || n == want || !tunable(nf) { // 0: not deployed, or switched off by hand
 			continue
 		}
-		pods := slices.DeleteFunc(slices.Clone(s.Pods), func(p pod) bool { return p.NF != nf })
-		slices.SortFunc(pods, func(a, b pod) int { return b.Created.Compare(a.Created) })
-		for i := 0; i < len(pods)-1; i++ {
-			p := pods[i]
-			if !p.Ready {
+		extra := c.extraPods(s, nf)
+		for i, p := range extra {
+			if !p.Ready || n < want {
 				continue // never served anything; the scale below takes it away
 			}
 			m, err := c.agents.metrics(ctx, c.agentURL(p))
 			if err != nil {
 				return fmt.Errorf("%s: %w", p.Name, err)
 			}
-			if err := c.removeInstance(ctx, c.agentURL(p), m.BootID, nf, p.Name, len(pods)-1-i); err != nil {
+			if err := c.removeInstance(ctx, c.agentURL(p), m.BootID, nf, p.Name, want+len(extra)-1-i); err != nil {
 				return err
 			}
 		}
-		if err := c.cluster.scale(ctx, nf, 1); err != nil {
+		if err := c.cluster.scale(ctx, nf, want); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *controller) waitForSinglePods(ctx context.Context) (*snapshot, error) {
+// waitForInitialPods waits until every NF has exactly its instance.initial pods
+// and all of them are ready.
+func (c *controller) waitForInitialPods(ctx context.Context) (*snapshot, error) {
 	for {
 		s, err := c.cluster.snapshot(ctx)
 		if err != nil {
@@ -137,8 +147,13 @@ func (c *controller) waitForSinglePods(ctx context.Context) (*snapshot, error) {
 				continue // [LB 1219] the gateway is not reset, nor waited for
 			}
 			count[p.NF]++
-			if count[p.NF] > 1 || !p.Ready {
+			if !p.Ready {
 				waiting = append(waiting, p.Name)
+			}
+		}
+		for nf, n := range s.Replicas {
+			if want := c.initial(nf); n > 0 && tunable(nf) && count[nf] != want {
+				waiting = append(waiting, fmt.Sprintf("%s(%d pods, not %d)", nf, count[nf], want))
 			}
 		}
 		if len(waiting) == 0 {
@@ -146,7 +161,7 @@ func (c *controller) waitForSinglePods(ctx context.Context) (*snapshot, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("still not down to one ready pod per NF: %s", strings.Join(waiting, " "))
+			return nil, fmt.Errorf("still not at instance.initial ready pods per NF: %s", strings.Join(waiting, " "))
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
@@ -155,9 +170,14 @@ func (c *controller) waitForSinglePods(ctx context.Context) (*snapshot, error) {
 // resetInstance sends the initial values and reads back what the process really
 // runs with.
 func (c *controller) resetInstance(ctx context.Context, p pod) (resetRow, error) {
-	row := resetRow{NF: p.NF, Instances: 1, Conns: map[string]int{}}
+	row := resetRow{NF: p.NF, Pod: p.Name, Instances: c.initial(p.NF), Conns: map[string]int{}}
 	url := c.agentURL(p)
 	m, err := c.agents.metrics(ctx, url)
+	// [LB 1221] A pod just added can be ready a moment before its agent listens.
+	for try := 0; err != nil && try < 20 && ctx.Err() == nil; try++ {
+		time.Sleep(250 * time.Millisecond)
+		m, err = c.agents.metrics(ctx, url)
+	}
 	if err != nil {
 		return row, err
 	}

@@ -43,6 +43,8 @@ type controller struct {
 
 	gcResetCh   chan chan gcResetReport // [GCT 1218] POST /gctuner/reset
 	gcResetDone chan gcResetReport
+
+	status atomic.Pointer[coreStatus] // [LB 1221] as of the last round, for GET /status (initial.go)
 	// --------------------------------------------------------------------------
 	n         int64 // rounds so far; "round" in every line of both log files
 	instances map[string]*instance
@@ -222,13 +224,17 @@ func (c *controller) round(ctx context.Context) {
 		c.cpuFree = keepLast(append(c.cpuFree, free), c.cfg.Instance.ScaleOut.Windows)
 	}
 	c.followDrains(ctx) // [LB 1219] scale-ins with LB, outside the one-at-a-time coordinator
-	// [LB 1219] Mode off (only with lb.enabled) decides nothing: no command, no
-	// instance change, no gctuner.
-	if !c.resetting && !c.gc.resetting && !c.pushOnly() {
-		c.decideInstances(ctx)
-		c.decideGC(ctx) // [GCT 1218] last: it waits for rounds in which nothing else was sent
+	// [LB 1219] Mode off (only with lb.enabled) decides nothing: no tuning, no
+	// scaling, no gctuner. [LB 1221] It keeps the initial number of instances.
+	if !c.resetting && !c.gc.resetting {
+		c.keepInitial(ctx)
+		if !c.pushOnly() {
+			c.decideInstances(ctx)
+			c.decideGC(ctx) // [GCT 1218] last: it waits for rounds in which nothing else was sent
+		}
 	}
-	c.pushView(ctx) // [LB 1219] after the decisions: a scale-in of this round is in this push already
+	c.pushView(ctx)   // [LB 1219] after the decisions: a scale-in of this round is in this push already
+	c.publishStatus() // [LB 1221]
 	c.logRound()
 }
 
@@ -300,15 +306,15 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	for host, p := range m.HTTP {
 		in.conns[host] = p.Conns
 	}
-	// [LB 1219] The gateway, and every instance in mode off, only gets read.
-	commands := tunable(in.NF) && !c.pushOnly()
 	if in.boot != m.BootID { // first contact, or the process restarted
 		*in = instance{pod: in.pod, boot: m.BootID, prev: m, procs: in.procs, ngap: in.ngap, conns: in.conns, peers: map[string]*policy.PeerState{}}
 		in.takeGC(m)
 		in.takeLB(m) // [LB 1219]
 		// An id of 0 means nobody has configured this process yet. Otherwise only
-		// the controller restarted, and what was tuned stays.
-		if m.LastDecision.ID == 0 && !c.resetting && commands {
+		// the controller restarted, and what was tuned stays; [LB 1221] not in mode
+		// off, where every process runs with the initial values, also one that was
+		// tuned before the switch to off. [LB 1219] The gateway is never commanded.
+		if (m.LastDecision.ID == 0 || c.pushOnly()) && !c.resetting && tunable(in.NF) {
 			c.sendInitial(ctx, in)
 		}
 		return
@@ -335,7 +341,7 @@ func (c *controller) onMetrics(ctx context.Context, in *instance, m *agentMetric
 	now.LatencyMs += float64(e.LatencyNs-pe.LatencyNs) / 1e6
 
 	peers := map[string]peerLine{}
-	if !c.resetting && !c.gc.resetting && commands {
+	if !c.resetting && !c.gc.resetting && tunable(in.NF) && !c.pushOnly() { // [LB 1219] not the gateway, nothing in mode off
 		peers = c.tune(ctx, in, m, prev)
 	}
 	c.logInstance(in, m, prev, w, peers, f)
@@ -455,7 +461,7 @@ func (c *controller) send(ctx context.Context, in *instance, cmd agentCommand, c
 	for i := range changes {
 		changes[i].ID, changes[i].Round, changes[i].NF, changes[i].Pod, changes[i].TDecide = cmd.DecisionID, c.n, in.NF, in.Name, stamp(decided)
 	}
-	if c.cfg.Mode != "act" {
+	if c.cfg.Mode == "observe" { // [LB 1221] mode off sends its initial commands
 		for _, d := range changes {
 			d.Result = "observe"
 			c.decisions.write(d)

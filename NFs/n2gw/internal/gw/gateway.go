@@ -11,7 +11,8 @@
 //   - InitialUEMessage without it (new UE): among the AMFs that are handshaked
 //     (HELLO_ACK), have answered NG Setup for this gNB, are not exiting (sent
 //     AMF Status Indication) and are Ready, not Retiring, not Down in the
-//     instance table (lb.Current()): the lowest CPU, a tie goes to the first;
+//     instance table (lb.Current()): the lowest CPU, a tie goes to the first,
+//     or [LB 1221] each in turn (lb.pick: round_robin);
 //   - with AMF-UE-NGAP-ID: the AMF numbered id/100000 (retiring ones too);
 //   - non-UE request (NG Setup, RAN Configuration Update, NG Reset, Error
 //     Indication without UE ids, ...): every handshaked AMF; NG Setup Request is
