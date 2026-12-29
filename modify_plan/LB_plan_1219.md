@@ -806,7 +806,7 @@ AMF 的功能代码不变：gNB 上下文的键本来就是（连接，gNB 编�
 ### 20.2 一起要改的设置（`deploy_shell/deploy_LB.sh`）
 - `ngapWorkerPoolSize: 7681`：调度器仍按 UE 键取模（6.1 节）。默认的 CPU 数 × 60 = 7680 和 2^32 的公因数太大，1000 个 gNB 的首条消息只落到 15 个 worker；7681 是质数，会落到 1000 个。脚本写进 chart 的 `amfcfg.yaml`，由 helm upgrade 生效。
 - `lb.pick: round_robin`：见 R1。
-- AMF 2 个。
+- AMF 2 个，UDM 3 个，UDR 2 个，其他 NF 各 1 个。UDR 只有 1 个时会是下一个瓶颈：R7525 单 instance 实测，3200 req/s 时它平均用 13.8 核，GOMAXPROCS 是 16。
 
 ### 20.3 代价
 - gateway 的线程数约等于 gNB 数 ×（1 + AMF 数）：1000 个 gNB、2 个 AMF 约 3000。Go 的上限是 10000，所以 1000 个 gNB 最多 8 个 AMF。

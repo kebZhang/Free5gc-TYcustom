@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ============================================================
-# [LB 1228] Deploy the load balancer version of free5GC: 2 AMF + 3 UDM (1 of every
+# [LB 1228] Deploy the load balancer version of free5GC: 2 AMF + 3 UDM + 2 UDR (1 of every
 # other NF), the controller and the N2 gateway. The three autoscaler rules (HTTP
 # connections, GOMAXPROCS, number of instances) are off: their values are the fixed
 # ones below. gctuner runs.
@@ -15,7 +15,7 @@ set -euo pipefail
 NAMESPACE="free5gc"
 WORK_DIR="/local/free5gc/gradiant-free5gc"
 LB_TAG="NF1HTTP_alllogs_LB_1222v1"   # both tars must come from the same build
-INSTANCES="{default: 1, AMF: 2, UDM: 3}"   # instances per NF
+INSTANCES="{default: 1, AMF: 2, UDM: 3, UDR: 2}"   # instances per NF
 INSTANCE_MAX=3                             # not below the largest number in INSTANCES
 HTTP_CONNS=8                               # connections per NF pair
 PROCS="{default: 8, AMF: 64, UDM: 64, UDR: 16, AUSF: 16}"   # GOMAXPROCS of each instance

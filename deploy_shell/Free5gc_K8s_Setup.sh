@@ -21,7 +21,7 @@ set -euo pipefail
 # cloudlab/K8s/ (K8S_DIR), which has to lie next to this checkout. To switch to a custom NF image afterwards, scp the tar to ~ on the
 # node and run there: ./deploy_newtar.sh <image.tar>
 # [LB 1228] The two LB tars (LB_TAG) and deploy_LB.sh are uploaded to ~ too, not run.
-# For 2 AMF + 3 UDM behind the N2 gateway run there afterwards: ./deploy_LB.sh
+# For 2 AMF + 3 UDM + 2 UDR behind the N2 gateway run there afterwards: ./deploy_LB.sh
 # [deploy_newtar 1123] deploy.sh was renamed to deploy_newtar.sh.
 # ============================================================
 
@@ -112,7 +112,7 @@ HOME_FILES=(                      # -> remote ~
   "${AS_DIR}/deploy/force_gctuner_gc_1218.sh"   # [GCT 1218] gctuner back to before the autoscaler ran (tuners off, GOGC back, one GC), between two runs
   "${SCRIPT_DIR}/restart_free5gc.sh"   # [LB 1221] this folder's; [restart 1216] ordered restart of every NF (UPF, NRF, others), image and UE data kept; [LB reset 1221] with lb.enabled the controller is paused so the new SMF gets index 0
   "${K8S_DIR}/Deploy_Update_Free5gc/deploy_newtar.sh"   # ./deploy_newtar.sh <image.tar>: load + helm upgrade + ordered restart (Step 3.6 injects params) [deploy_newtar 1123]
-  "${SCRIPT_DIR}/deploy_LB.sh"         # [LB 1228] ./deploy_LB.sh: LB_TARS with 2 AMF + 3 UDM, controller and N2 gateway (Step 3.6 injects params)
+  "${SCRIPT_DIR}/deploy_LB.sh"         # [LB 1228] ./deploy_LB.sh: LB_TARS with 2 AMF + 3 UDM + 2 UDR, controller and N2 gateway (Step 3.6 injects params)
   "${K8S_DIR}/Deploy_Update_Free5gc/Update_opengctrace_Max128_GCon.sh"     # [Update scripts 1123] every NF GOMAXPROCS=128 (nproc if less) + gctrace, GC default; ordered restart + per-NF check. [AS 1217] start values of the autoscaler
   "${K8S_DIR}/Deploy_Update_Free5gc/Update_opengctrace_AMF128UDR128_32_GCon.sh"   # [AS 1216] amf, udr 128 (or nproc if less) / others 32 + gctrace (the autoscaler's start values until 12-17)
   "${K8S_DIR}/Deploy_Update_Free5gc/Update_opengctrace_Max12832_GCon.sh"   # [Update scripts 1123] amf 128 / others 32 + gctrace, GC default; same restart + check
@@ -681,7 +681,7 @@ echo "  kubectl exec -it -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- bash"
 echo "  cd ${PR_POD_PATH} && ./entry_free5gc.sh"
 echo "To switch the NFs to a custom image: scp the tar to ~ on the node, then there:"
 echo "  ./deploy_newtar.sh <image.tar>"
-echo "Or the load balancer version, 2 AMF + 3 UDM (tars already in ~):"   # [LB 1228]
+echo "Or the load balancer version, 2 AMF + 3 UDM + 2 UDR (tars already in ~):"   # [LB 1228]
 echo "  ./deploy_LB.sh"
 echo "Then set GOMAXPROCS / gctrace (also restarts every NF and checks it):"
 echo "  ./Update_opengctrace_Max128_GCon.sh      (or ./Update_opengctrace_Max12832_GCon.sh)"
