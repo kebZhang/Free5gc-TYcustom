@@ -783,3 +783,33 @@ mode off 下，controller 还给每个 NF 进程发一次 `http_conn.initial` �
 - controller 运行时滚动重启 SMF 会用掉新编号；编号用完后新 SMF 一直不就绪，运行 `~/reset_autoscaler.sh` 从 0 重新编号。
 
 状态：单元测试通过，部署脚本用假的 kubectl 跑过；未上集群。
+
+---
+
+## 20. gateway 到每个 AMF 的多条连接（12-29）
+
+代码标记 `[N2 conns 1229]`。取代 D3、5.1、5.2 节里"每个 AMF 一条 association，所有 gNB 共用"。
+
+**原因**：1000 个 gNB 汇到一条 SCTP 上。首跑（C6320，1000 req/s）中一条连接最多读 7,000–10,000 条/s，并反复停顿，认证往返平均 90 ms；3200 req/s、2 个 AMF 时每条就需要 9,600 条/s。停顿的根本原因还没查清。
+
+### 20.1 设计
+- 环境变量 `N2GW_CONNS_PER_AMF`（`autoscaler/deploy/n2gw-deploy.yaml`）：`0`（默认）= 每个 gNB 一条；`N` = 所有 gNB 共用 N 条，按 gNB 编号 % N；`1` = 原来的做法。
+- 每个 gNB 一条时：gNB 连上就给它向每个 AMF 各开一条，gNB 断开就关掉（AMF 按直连 gNB 断开处理，不再发 GNB_DOWN）。同一个 gNB 的消息始终走同一条，顺序不变。
+- 每个 AMF 另有 0 号连接，不属于任何 gNB：最先建立，用 HELLO 拿到 AMF 编号，拿到之后才开其他连接。没有 gNB 时它也在，controller 靠它判断 AMF 可用。
+- AMF 编号属于 AMF，不属于连接：后开的连接在 HELLO 里带已有的编号。AMF 的最后一条连接断开后才忘掉这个 AMF，重连时用新编号。
+- 一条连接断开只影响它自己的 gNB；1 s 后重连，并补发 NG Setup。
+- 每个 AMF 同时最多 64 个连接在建立（AMF 的 accept 队列是 128）。
+- 顺带修正：NG Setup 和 HELLO_ACK 同时发生时，同一个请求可能发给 AMF 两次；现在只发一次。
+
+AMF 的功能代码不变：gNB 上下文的键本来就是（连接，gNB 编号）。
+
+### 20.2 一起要改的设置（`deploy_shell/deploy_LB.sh`）
+- `ngapWorkerPoolSize: 7681`：调度器仍按 UE 键取模（6.1 节）。默认的 CPU 数 × 60 = 7680 和 2^32 的公因数太大，1000 个 gNB 的首条消息只落到 15 个 worker；7681 是质数，会落到 1000 个。脚本写进 chart 的 `amfcfg.yaml`，由 helm upgrade 生效。
+- `lb.pick: round_robin`：见 R1。
+- AMF 2 个。
+
+### 20.3 代价
+- gateway 的线程数约等于 gNB 数 ×（1 + AMF 数）：1000 个 gNB、2 个 AMF 约 3000。Go 的上限是 10000，所以 1000 个 gNB 最多 8 个 AMF。
+- N2GW_log 的每秒 summary 新增 `amf_conns`：可用连接总数，每个 gNB 一条时应等于（gNB 数 + 1）× AMF 数。
+
+状态：单元测试通过（1000 个 gNB × 2 个 AMF 的模拟连接，含竞态检测），Linux 编译通过；没有用真实 SCTP 测过，未上集群。

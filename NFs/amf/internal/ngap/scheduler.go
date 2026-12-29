@@ -264,6 +264,11 @@ func (s *UEScheduler) workerForConn(conn net.Conn) int {
 // association; otherwise it hashes by UEID (original behaviour).
 func (s *UEScheduler) DispatchTask(task Task) bool {
 	var workerIndex int
+	// [N2 conns 1229] The gateway may also have one association per gNB (plan 20);
+	// the rule below holds for any number of them. The first message of a UE has
+	// the key 1<<63 | gNB<<32 | RAN id: with the default pool (CPUs x 60) 1000
+	// gNBs fall on 15 workers (128 CPUs), so set ngapWorkerPoolSize to a prime
+	// above the number of gNBs (deploy_LB.sh: 7681).
 	// [LB 1219] plan 6.1: the N2 gateway's single association carries every
 	// gNB. Pinning it to one worker (dGNB mode) would put the whole AMF on one
 	// worker, so its messages are always hashed by the UE key the gateway put in

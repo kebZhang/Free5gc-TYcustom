@@ -81,7 +81,7 @@ func (g *Gateway) uplink(gn *gnb, frame []byte, kin, rx int64, shard uint64) {
 		r.route = routeNew
 		if info.HasTMSI {
 			r.route = routeTMSIMiss
-			if a := g.amfByNum(lb.AMFOf(uint64(info.TMSI))); a != nil && a.takesUE(gn.num) {
+			if a := g.connTo(lb.AMFOf(uint64(info.TMSI)), gn.num); a != nil && a.takesUE(gn.num) {
 				target, r.route = a, routeTMSI
 			}
 		}
@@ -97,7 +97,7 @@ func (g *Gateway) uplink(gn *gnb, frame []byte, kin, rx int64, shard uint64) {
 		n := lb.AMFOf(info.AMFUeID)
 		r.route, r.amf = routeNGAPID, int32(n)
 		// Retiring or exiting AMFs still get the UEs they own.
-		if target = g.amfByNum(n); target == nil || !target.up.Load() {
+		if target = g.connTo(n, gn.num); target == nil || !target.up.Load() {
 			target, r.route, r.why = nil, routeDrop, whyNoAMF
 		}
 
@@ -113,7 +113,7 @@ func (g *Gateway) uplink(gn *gnb, frame []byte, kin, rx int64, shard uint64) {
 		// Reply to an AMF-initiated non-UE procedure.
 		n := int(gn.replyTo[info.Proc].Load())
 		r.route, r.amf = routeReply, int32(n)
-		if target = g.amfByNum(n); target == nil || !target.up.Load() {
+		if target = g.connTo(n, gn.num); target == nil || !target.up.Load() {
 			target, r.route, r.why = nil, routeDrop, whyNoReply
 		}
 	}
@@ -126,7 +126,7 @@ func (g *Gateway) uplink(gn *gnb, frame []byte, kin, rx int64, shard uint64) {
 	if r.route == routeBcast {
 		g.broadcast(gn, info.Proc, frame, &r)
 	} else {
-		r.amf = int32(target.num.Load())
+		r.amf = int32(target.amf.num.Load())
 		if LogEnabled {
 			r.tx0 = nowNs()
 		}
@@ -153,24 +153,30 @@ func isBcastRequest(proc uint8) bool {
 // broadcast sends a non-UE request to every handshaked AMF (plan 5.3). One log
 // record for all copies, amf = -1.
 func (g *Gateway) broadcast(gn *gnb, proc uint8, frame []byte, r *rec) {
+	if isBcastRequest(proc) {
+		// Before sending, and before the request is stored below (helloAck may
+		// replay it at once): a fast reply must find it.
+		gn.pending[proc].Store(true)
+	}
+	var to []*amfConn
 	if proc == ngapx.ProcNGSetup {
-		// Stored before sending, under the lock helloAck takes, so an AMF that
-		// becomes usable meanwhile gets it either here or as a replay.
+		// Stored under the lock helloAck takes, together with the choice of the
+		// AMFs it goes to here, so an AMF that becomes usable meanwhile gets it
+		// exactly once: here or as a replay. [N2 conns 1229] It could be both
+		// before; with an association per gNB the two happen at the same time
+		// for every gNB.
 		req := bytes.Clone(frame[lb.FrameHdrLen:])
 		g.mu.Lock()
 		gn.setupReq = req
+		to = g.usableConns(gn.num)
 		g.mu.Unlock()
-	}
-	if isBcastRequest(proc) {
-		gn.pending[proc].Store(true) // before sending: a fast reply must find it
+	} else {
+		to = g.usableConns(gn.num)
 	}
 	if LogEnabled {
 		r.tx0 = nowNs()
 	}
-	for _, a := range *g.amfs.Load() {
-		if a == nil || !a.up.Load() {
-			continue
-		}
+	for _, a := range to {
 		if queued, _ := a.sendUL(frame, r, false); queued {
 			r.queued = true
 		}
@@ -180,10 +186,23 @@ func (g *Gateway) broadcast(gn *gnb, proc uint8, frame []byte, r *rec) {
 	}
 }
 
+// usableConns returns the handshaked association of gNB gnbNum to every AMF.
+func (g *Gateway) usableConns(gnbNum uint32) (out []*amfConn) {
+	for _, p := range *g.amfs.Load() {
+		if p == nil {
+			continue
+		}
+		if a := p.conn(g.slotOf(gnbNum)); a != nil && a.up.Load() {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
 // pickNew chooses the AMF for a new UE of gNB gnbNum (plan 5.5, E11): among the
 // AMF rows of the newest instance table that are Ready, not Retiring and not
-// Down, whose association is handshaked, has set up this gNB and is not
-// exiting, the lowest CPU; a tie goes to the first row. [LB 1221] With lb.pick
+// Down, whose association for this gNB is handshaked and has set it up, and which
+// are not exiting, the lowest CPU; a tie goes to the first row. [LB 1221] With lb.pick
 // round_robin these AMFs take turns instead, in table order. No lock: the table
 // and the address map are atomic snapshots (P5).
 func (g *Gateway) pickNew(gnbNum uint32) *amfConn {
@@ -191,7 +210,7 @@ func (g *Gateway) pickNew(gnbNum uint32) *amfConn {
 	if v == nil {
 		return nil
 	}
-	conns := *g.byAddr.Load()
+	amfs, slot := *g.byAddr.Load(), g.slotOf(gnbNum)
 	var best *amfConn
 	var bestCPU float64
 	var buf [16]*amfConn
@@ -201,7 +220,11 @@ func (g *Gateway) pickNew(gnbNum uint32) *amfConn {
 		if in.NF != "AMF" || !in.Ready || in.Retiring || in.Down {
 			continue
 		}
-		a := conns[in.NGAPAddr]
+		p := amfs[in.NGAPAddr]
+		if p == nil {
+			continue
+		}
+		a := p.conn(slot)
 		if a == nil || !a.takesNewUE(gnbNum) {
 			continue
 		}

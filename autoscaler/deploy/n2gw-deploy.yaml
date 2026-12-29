@@ -33,6 +33,7 @@ spec:
           env:
             - {name: N2GW_LISTEN, value: "0.0.0.0:38412"}
             - {name: N2GW_LOG_PATH, value: /tmp/N2GW_log.txt}
+            - {name: N2GW_CONNS_PER_AMF, value: "0"}   # [N2 conns 1229] SCTP associations to each AMF: 0 = one per gNB, N = N shared by all gNBs (1 = as before 12-29)
           ports:
             - {name: ngap, containerPort: 38412, protocol: SCTP}
             - {name: agent, containerPort: 7070, protocol: TCP}

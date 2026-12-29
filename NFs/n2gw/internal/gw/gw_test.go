@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,7 @@ import (
 type fakeConn struct {
 	name  string
 	keep  bool          // record what is sent (false: only count, for the allocation test)
+	onTx  func([]byte)  // [N2 conns 1229] called with every message sent, may be nil
 	full  atomic.Bool   // TrySend answers ErrWouldBlock
 	gate  chan struct{} // non-nil: a blocking Send waits until it is closed
 	in    chan []byte   // what Recv returns
@@ -59,6 +61,9 @@ func (f *fakeConn) record(b []byte) error {
 		f.mu.Lock()
 		f.sent = append(f.sent, bytes.Clone(b))
 		f.mu.Unlock()
+	}
+	if f.onTx != nil {
+		f.onTx(b)
 	}
 	return nil
 }
@@ -101,11 +106,14 @@ func (f *fakeConn) last(t *testing.T) []byte {
 
 // ---- helpers -------------------------------------------------------------------
 
+// newGW: one association per AMF, shared by all gNBs. One per gNB is tested in
+// conns_test.go. [N2 conns 1229]
 func newGW(t *testing.T) *Gateway {
 	t.Helper()
 	return New(Config{
-		LogPath: filepath.Join(t.TempDir(), "N2GW_log.txt"),
-		Dial:    func(string) (Conn, error) { return nil, errors.New("no dialing in tests") },
+		ConnsPerAMF: 1,
+		LogPath:     filepath.Join(t.TempDir(), "N2GW_log.txt"),
+		Dial:        func(string) (Conn, error) { return nil, errors.New("no dialing in tests") },
 	})
 }
 
@@ -128,7 +136,7 @@ func setView(rows ...amfRow) {
 func addAMF(t *testing.T, g *Gateway, addr string, num uint32) (*amfConn, *fakeConn) {
 	t.Helper()
 	f := newFake(addr)
-	a, err := g.attachAMF(addr, f)
+	a, err := g.attachAMF(addr, 0, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +300,7 @@ func TestUplinkRouting(t *testing.T) {
 	wantRoute(t, g, routeSwallow, 0)
 	dl(g, a1, gn.num, 0, ngaptest.OverloadStart())
 	wantRoute(t, g, routeSwallow, 0)
-	if len(gc.msgs()) != n || !a1.exiting.Load() {
+	if len(gc.msgs()) != n || !a1.amf.exiting.Load() {
 		t.Fatal("AMF Status Indication reached the gNB")
 	}
 	ul(t, g, gn, ngaptest.InitialUEMessage(11, 30, nil))
@@ -339,6 +347,7 @@ func TestRoundRobin(t *testing.T) {
 	if n := fakes[2].count.Load(); n != 11 {
 		t.Fatalf("AMF 3 got %d messages, want 10 and that of its own UE", n)
 	}
+	view.Instances = slices.Clone(view.Instances) // a gateway of another test may still read the old table
 	view.Instances[1].Retiring = true
 	lb.SetView(view)
 	if got := send(30); got != [3]int64{15, 0, 15} {
@@ -462,14 +471,14 @@ func TestBacklogKeepsOrder(t *testing.T) {
 }
 
 func TestBacklogLimit(t *testing.T) {
-	g := New(Config{LogPath: filepath.Join(t.TempDir(), "x"), BacklogMax: 1,
+	g := New(Config{ConnsPerAMF: 1, LogPath: filepath.Join(t.TempDir(), "x"), BacklogMax: 1,
 		Dial: func(string) (Conn, error) { return nil, errors.New("no") }})
 	_, f2 := addAMF(t, g, "10.0.0.2:38412", 2)
 	gn := g.addGNB(newFake("gnb"))
 	f2.gate = make(chan struct{})
 	f2.full.Store(true)
 	ul(t, g, gn, ngaptest.UplinkNASTransport(200001, 1)) // the writer takes it and blocks
-	b := &g.amfByNum(2).bl
+	b := &g.connTo(2, gn.num).bl
 	queued := func() int { b.mu.Lock(); defer b.mu.Unlock(); return len(b.q) - b.head }
 	deadline := time.Now().Add(5 * time.Second)
 	for b.n.Load() != 1 || queued() != 0 {
@@ -534,7 +543,7 @@ func TestDownlinkBacklog(t *testing.T) {
 }
 
 func TestDownlinkBacklogLimit(t *testing.T) {
-	g := New(Config{LogPath: filepath.Join(t.TempDir(), "x"), GNBBacklogMax: 1,
+	g := New(Config{ConnsPerAMF: 1, LogPath: filepath.Join(t.TempDir(), "x"), GNBBacklogMax: 1,
 		Dial: func(string) (Conn, error) { return nil, errors.New("no") }})
 	a1, _ := addAMF(t, g, "10.0.0.1:38412", 1)
 	slow := newFake("gnb")
@@ -598,11 +607,11 @@ func TestGNBDownAndAMFGone(t *testing.T) {
 func TestAMFNumbers(t *testing.T) {
 	g := newGW(t)
 	a, f := addAMF(t, g, "10.0.0.1:38412", 7) // an AMF that already had number 7
-	if a.num.Load() != 7 || binary.BigEndian.Uint32(f.msgs()[0][lb.FrameHdrLen:]) != 1 {
+	if a.amf.num.Load() != 7 || binary.BigEndian.Uint32(f.msgs()[0][lb.FrameHdrLen:]) != 1 {
 		t.Fatal("HELLO / HELLO_ACK numbers")
 	}
 	f2 := newFake("b")
-	b, _ := g.attachAMF("10.0.0.2:38412", f2)
+	b, _ := g.attachAMF("10.0.0.2:38412", 0, f2)
 	if s := binary.BigEndian.Uint32(f2.msgs()[0][lb.FrameHdrLen:]); s != 8 {
 		t.Fatalf("suggested %d after an ACK of 7", s)
 	}
@@ -619,7 +628,7 @@ func TestReaderLoops(t *testing.T) {
 	g := newGW(t)
 	fa := newFake("10.0.0.1:38412")
 	done := make(chan struct{})
-	go func() { g.serveAMF("10.0.0.1:38412", fa); close(done) }()
+	go func() { g.serveAMF("10.0.0.1:38412", 0, fa); close(done) }()
 	ack := make([]byte, lb.FrameHdrLen+4)
 	lb.PutFrameHdr(ack, lb.FrameHdr{Type: lb.FrameHelloAck})
 	binary.BigEndian.PutUint32(ack[lb.FrameHdrLen:], 1)
@@ -703,7 +712,7 @@ func TestNoAllocations(t *testing.T) {
 
 func TestLogLines(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "N2GW_log.txt")
-	g := New(Config{LogPath: path, Dial: func(string) (Conn, error) { return nil, errors.New("no") }})
+	g := New(Config{ConnsPerAMF: 1, LogPath: path, Dial: func(string) (Conn, error) { return nil, errors.New("no") }})
 	lb.SetView(lb.View{Enabled: true}) // no AMF rows: the manager has nothing to dial
 	g.Start()
 	a1, _ := addAMF(t, g, "10.0.0.1:38412", 1)
@@ -734,7 +743,7 @@ func TestLogLines(t *testing.T) {
 		if m["type"] == "summary" {
 			sawSummary = true
 			if m["ul"] == nil || m["backlog_max"] == nil || m["ring_dropped"].(float64) != 0 ||
-				m["gnb_backlog_dropped"] == nil || m["gnb_backlog_max"] == nil { // [DL backlog 1221]
+				m["gnb_backlog_dropped"] == nil || m["gnb_backlog_max"] == nil || m["amf_conns"] == nil { // [DL backlog 1221]
 				t.Fatalf("summary %v", m)
 			}
 			continue

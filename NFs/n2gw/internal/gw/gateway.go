@@ -1,6 +1,13 @@
 // Package gw is the N2 gateway ([LB 1219], modify_plan/LB_plan_1219.md section 5,
-// logging 16.0-16.3): gNBs connect only to it, and it keeps one SCTP association
-// to every AMF instance and forwards NGAP between them.
+// logging 16.0-16.3): gNBs connect only to it, and it keeps SCTP associations to
+// every AMF instance and forwards NGAP between them.
+//
+// [N2 conns 1229] Associations to one AMF (plan 20): number 0 opens first, gets
+// the AMF number (HELLO) and belongs to no gNB; then one more for every connected
+// gNB, which carries only that gNB's messages, as if the gNB were connected to
+// the AMF directly. It is opened when the gNB connects and closed when it leaves.
+// Config.ConnsPerAMF = N instead shares N associations: gNB number % N.
+// Until 12-29 all gNBs shared one.
 //
 // Uplink (gNB -> AMF), plan 5.3. One reader goroutine per gNB reads a message
 // into buf[21:], parses it with the light parser (ngapx, P1), picks the AMF,
@@ -21,9 +28,10 @@
 //     (gNB, procedure code).
 //
 // Sends to an AMF use MSG_DONTWAIT; on EAGAIN the message is copied into that
-// AMF's backlog, which its own writer goroutine sends blocking and in order (P8).
+// association's backlog, which its own writer goroutine sends blocking and in
+// order (P8).
 //
-// Downlink (AMF -> gNB), plan 5.4. One reader goroutine per AMF reads a frame,
+// Downlink (AMF -> gNB), plan 5.4. One reader goroutine per association reads a frame,
 // looks only at the frame header and the first two NGAP bytes, and sends
 // buf[21:] to the gNB by number: replies to broadcast requests are forwarded
 // once per gNB (dedup), AMF Status Indication / Overload Start, Stop / AMF
@@ -70,8 +78,16 @@ const (
 	// maxMsg is the receive buffer of each reader goroutine. NGAP messages of
 	// registration and PDU session setup are a few hundred bytes to a few KiB.
 	maxMsg = 256 << 10
+	// maxFrame is the same for a reader of an AMF association. [N2 conns 1229]
+	// Smaller: there is one per gNB and AMF.
+	maxFrame = 64 << 10
 
-	defaultBacklogMax     = 65536 // P8: per AMF; beyond it a message is dropped and logged
+	// maxDials is how many associations to one AMF are opened at the same time.
+	// [N2 conns 1229] The AMF's accept queue holds 128 (syscall.SOMAXCONN); one
+	// more would be refused.
+	maxDials = 64
+
+	defaultBacklogMax     = 65536 // P8: per AMF association; beyond it a message is dropped and logged
 	defaultGNBBacklogMax  = 65536 // [DL backlog 1221] the same, per gNB
 	defaultReconnectEvery = time.Second
 	defaultPollEvery      = 100 * time.Millisecond
@@ -94,8 +110,9 @@ type Config struct {
 	ReconnectEvery time.Duration                   // between attempts to (re)connect an AMF
 	PollEvery      time.Duration                   // how often the instance table is checked for AMFs
 	HelloWarnAfter time.Duration                   // log when an AMF has not answered HELLO by then
-	BacklogMax     int                             // P8 bound, per AMF
+	BacklogMax     int                             // P8 bound, per AMF association
 	GNBBacklogMax  int                             // [DL backlog 1221] the same bound, per gNB
+	ConnsPerAMF    int                             // [N2 conns 1229] 0: one per gNB; N: N shared by all gNBs
 }
 
 // Gateway holds the gNB and AMF associations.
@@ -105,15 +122,15 @@ type Gateway struct {
 	// mu serialises membership changes only: gNB/AMF connect and disconnect,
 	// HELLO_ACK, NG Setup Request storage, AMF numbering, sessions. The
 	// forwarding paths never take it.
-	mu       sync.Mutex
-	nextGnb  uint32              // last gNB number handed out; numbers start at 1 and are never reused
-	nextAMF  uint32              // next AMF number to suggest in HELLO; starts at 1, never reused
-	sessions map[string]*session // AMF NGAP address -> its (re)connect loop
+	mu      sync.Mutex
+	nextGnb uint32             // last gNB number handed out; numbers start at 1 and are never reused
+	nextAMF uint32             // next AMF number to suggest in HELLO; starts at 1, never reused
+	targets map[string]*target // AMF NGAP address -> its (re)connect loops
 
 	// Copy-on-write snapshots, replaced under mu, read without a lock.
-	gnbs   atomic.Pointer[[]*gnb]              // index = gNB number
-	amfs   atomic.Pointer[[]*amfConn]          // index = AMF number (after HELLO_ACK)
-	byAddr atomic.Pointer[map[string]*amfConn] // NGAP address -> live association
+	gnbs   atomic.Pointer[[]*gnb]          // index = gNB number
+	amfs   atomic.Pointer[[]*amf]          // index = AMF number (after HELLO_ACK)
+	byAddr atomic.Pointer[map[string]*amf] // NGAP address -> AMF with a live association
 
 	ulSeq       atomic.Uint64 // the gateway's sequence number of uplink frames (plan 5.2)
 	shardSeq    atomic.Uint64 // gives every producer goroutine its own ring shard
@@ -159,27 +176,63 @@ func (gn *gnb) sendDL(msg []byte, r *rec) (queued bool, why uint8) {
 	return send(gn.c, &gn.bl, msg, r, true)
 }
 
+// amf is one AMF instance with at least one live association. [N2 conns 1229]
+// When the last one ends it is forgotten; the next connect makes a new one.
+type amf struct {
+	addr    string        // NGAP address
+	suggest uint32        // the number HELLO offers it; never offered to another AMF
+	num     atomic.Uint32 // its number, from the first HELLO_ACK; 0 before
+	exiting atomic.Bool   // sent AMF Status Indication: no new UEs (plan 5.4, E23)
+	live    int           // associations attached; under Gateway.mu
+
+	// conns[slot] is the association of that slot, nil if there is none. An
+	// element is replaced in place, the slice only to grow it; both under
+	// Gateway.mu. Read without a lock.
+	conns atomic.Pointer[[]atomic.Pointer[amfConn]]
+}
+
+func (a *amf) conn(slot uint32) *amfConn {
+	s := *a.conns.Load()
+	if uint64(slot) >= uint64(len(s)) {
+		return nil
+	}
+	return s[slot].Load()
+}
+
+// setConn: under Gateway.mu.
+func (a *amf) setConn(slot uint32, c *amfConn) {
+	s := *a.conns.Load()
+	if int(slot) >= len(s) {
+		grown := make([]atomic.Pointer[amfConn], max(2*len(s), int(slot)+1))
+		for i := range s {
+			grown[i].Store(s[i].Load())
+		}
+		s = grown
+		a.conns.Store(&s)
+	}
+	s[slot].Store(c)
+}
+
 // amfConn is one association with one AMF instance. A reconnect makes a new one.
 type amfConn struct {
-	addr string
+	amf  *amf
+	slot uint32 // see slotOf
 	c    Conn
 
-	num     atomic.Uint32 // AMF number from HELLO_ACK; 0 before
-	up      atomic.Bool   // HELLO_ACK received and the association alive
-	exiting atomic.Bool   // sent AMF Status Indication: no new UEs (plan 5.4, E23)
-	gone    atomic.Bool   // the association ended
+	up   atomic.Bool // HELLO_ACK received and the association alive
+	gone atomic.Bool // the association ended
 
 	// setup is a bitset over gNB numbers: the AMF answered that gNB's NG Setup
 	// Request successfully. Only then may new UEs of that gNB go to it: the AMF
 	// drops UE messages of a gNB it has no context for (plan 5.4). Written by
-	// this AMF's reader goroutine only (copy-on-write).
+	// this association's reader goroutine only (copy-on-write).
 	setup atomic.Pointer[[]uint64]
 
 	bl backlog
 }
 
-func newAMFConn(addr string, c Conn, limit int, dropped *atomic.Uint64) *amfConn {
-	a := &amfConn{addr: addr, c: c}
+func newAMFConn(p *amf, slot uint32, c Conn, limit int, dropped *atomic.Uint64) *amfConn {
+	a := &amfConn{amf: p, slot: slot, c: c}
 	empty := []uint64{}
 	a.setup.Store(&empty)
 	a.bl.init(limit, dropped)
@@ -209,12 +262,18 @@ func (a *amfConn) takesUE(g uint32) bool { return a.up.Load() && a.setupDone(g) 
 
 // takesNewUE: this AMF may be chosen for a new UE of gNB g (the instance-table
 // conditions are checked by pickNew).
-func (a *amfConn) takesNewUE(g uint32) bool { return a.takesUE(g) && !a.exiting.Load() }
+func (a *amfConn) takesNewUE(g uint32) bool { return a.takesUE(g) && !a.amf.exiting.Load() }
 
-// session is the connect/reconnect loop of one AMF NGAP address.
-type session struct {
-	addr   string
-	wanted bool // under Gateway.mu: in the table and not Down
+// target is one AMF NGAP address of the instance table. Every slot in slots has
+// its own connect/reconnect loop (runSession).
+type target struct {
+	addr    string
+	dialing chan struct{} // holds one element per connect in progress, at most maxDials
+	failing atomic.Bool   // the last connect failed; logged once per failure streak
+
+	// under Gateway.mu
+	wanted bool // in the table and not Down
+	slots  map[uint32]bool
 }
 
 // New makes a Gateway; Start begins its background work.
@@ -234,10 +293,13 @@ func New(cfg Config) *Gateway {
 	if cfg.GNBBacklogMax <= 0 {
 		cfg.GNBBacklogMax = defaultGNBBacklogMax
 	}
-	g := &Gateway{cfg: cfg, nextAMF: 1, sessions: map[string]*session{}}
+	if cfg.ConnsPerAMF < 0 {
+		cfg.ConnsPerAMF = 0
+	}
+	g := &Gateway{cfg: cfg, nextAMF: 1, targets: map[string]*target{}}
 	g.gnbs.Store(&[]*gnb{})
-	g.amfs.Store(&[]*amfConn{})
-	g.byAddr.Store(&map[string]*amfConn{})
+	g.amfs.Store(&[]*amf{})
+	g.byAddr.Store(&map[string]*amf{})
 	if LogEnabled {
 		g.ring = lb.NewRing[rec](ringShards, ringPerShard)
 		g.logStop, g.logDone = make(chan struct{}), make(chan struct{})
@@ -292,12 +354,43 @@ func (g *Gateway) gnbByNum(n uint32) *gnb {
 	return s[n]
 }
 
-func (g *Gateway) amfByNum(n int) *amfConn {
+func (g *Gateway) amfByNum(n int) *amf {
 	s := *g.amfs.Load()
 	if n <= 0 || n >= len(s) {
 		return nil
 	}
 	return s[n]
+}
+
+// slotOf returns which association to an AMF carries the messages of gNB gnbNum:
+// always the same one, so they keep their order. [N2 conns 1229] gNB numbers
+// start at 1, so with one association per gNB slot 0 belongs to no gNB.
+func (g *Gateway) slotOf(gnbNum uint32) uint32 {
+	if n := g.cfg.ConnsPerAMF; n > 0 {
+		return gnbNum % uint32(n)
+	}
+	return gnbNum
+}
+
+// connTo returns the association with AMF number n that carries gNB gnbNum, nil
+// if there is none.
+func (g *Gateway) connTo(n int, gnbNum uint32) *amfConn {
+	a := g.amfByNum(n)
+	if a == nil {
+		return nil
+	}
+	return a.conn(g.slotOf(gnbNum))
+}
+
+// slotInUse: under mu.
+func (g *Gateway) slotInUse(slot uint32) bool {
+	return slot == 0 || g.cfg.ConnsPerAMF > 0 || g.gnbByNum(slot) != nil
+}
+
+// hasNumber: the AMF at addr is connected and has its number. Under mu.
+func (g *Gateway) hasNumber(addr string) bool {
+	a := (*g.byAddr.Load())[addr]
+	return a != nil && a.num.Load() != 0
 }
 
 // addGNB numbers a new gNB association (from 1, never reused, plan 5.2).
@@ -313,10 +406,18 @@ func (g *Gateway) addGNB(c Conn) *gnb {
 	s[gn.num] = gn
 	g.gnbs.Store(&s)
 	go g.runBacklog(c, &gn.bl, g.shardSeq.Add(1)) // [DL backlog 1221] idle until a send to this gNB would block
+	if g.cfg.ConnsPerAMF == 0 {                   // [N2 conns 1229] its own association to every AMF
+		for _, t := range g.targets {
+			if t.wanted && g.hasNumber(t.addr) { // otherwise helloAck starts it
+				g.startSession(t, gn.num)
+			}
+		}
+	}
 	return gn
 }
 
-// removeGNB forgets a gNB and tells every AMF with GNB_DOWN (plan 5.4).
+// removeGNB forgets a gNB and tells every AMF (plan 5.4): [N2 conns 1229] by
+// closing the gNB's own association, or with GNB_DOWN on a shared one.
 func (g *Gateway) removeGNB(gn *gnb) {
 	g.mu.Lock()
 	old := *g.gnbs.Load()
@@ -334,10 +435,17 @@ func (g *Gateway) removeGNB(gn *gnb) {
 	_ = gn.c.Close()
 
 	n := 0
-	for _, a := range *g.amfs.Load() {
-		if a == nil || !a.up.Load() {
-			continue
+	if g.cfg.ConnsPerAMF == 0 { // [N2 conns 1229] attachAMF refuses this gNB's slot from here on
+		for _, p := range *g.byAddr.Load() {
+			if a := p.conn(gn.num); a != nil {
+				_ = a.c.Close() // its reader goroutine sees it and calls dropAMF
+				n++
+			}
 		}
+		log.Printf("gNB %d (%s) disconnected; its association to %d AMF(s) closed", gn.num, gn.c.RemoteAddr(), n)
+		return
+	}
+	for _, a := range g.usableConns(gn.num) {
 		f := make([]byte, lb.FrameHdrLen)
 		lb.PutFrameHdr(f, lb.FrameHdr{Type: lb.FrameGNBDown, GnbID: gn.num, UEKey: lb.UEKeyGNB(gn.num), Seq: g.ulSeq.Add(1)})
 		// Through the backlog path, so it stays behind this gNB's earlier messages.
@@ -370,63 +478,122 @@ func (g *Gateway) manageAMFs() {
 		}
 		g.mu.Lock()
 		for addr := range want {
-			if s := g.sessions[addr]; s != nil {
-				s.wanted = true
-				continue
+			t := g.targets[addr]
+			if t == nil {
+				t = &target{addr: addr, dialing: make(chan struct{}, maxDials), slots: map[uint32]bool{}}
+				g.targets[addr] = t
 			}
-			s := &session{addr: addr, wanted: true}
-			g.sessions[addr] = s
-			go g.runSession(s)
+			t.wanted = true
+			g.startSessions(t)
 		}
-		for addr, s := range g.sessions {
+		for addr, t := range g.targets {
 			if !want[addr] {
 				// Left alone while connected (it may still carry UEs, and a
-				// dying pod closes it anyway); only reconnects stop.
-				s.wanted = false
+				// dying pod closes it anyway); only (re)connects stop.
+				t.wanted = false
 			}
 		}
 		g.mu.Unlock()
 	}
 }
 
-// runSession connects to one AMF, serves the association until it ends, and
-// tries again every ReconnectEvery while the AMF is still wanted.
-func (g *Gateway) runSession(s *session) {
-	failing := false
+// startSessions starts the connect loops an AMF needs and does not have yet.
+// [N2 conns 1229] First only slot 0; the others follow when its HELLO_ACK is
+// there (helloAck), so the AMF has its number and its ID range before any gNB is
+// set up on it. Under mu.
+func (g *Gateway) startSessions(t *target) {
+	if !t.wanted {
+		return
+	}
+	g.startSession(t, 0)
+	if !g.hasNumber(t.addr) {
+		return
+	}
+	for slot := 1; slot < g.cfg.ConnsPerAMF; slot++ {
+		g.startSession(t, uint32(slot))
+	}
+	if g.cfg.ConnsPerAMF == 0 {
+		for _, gn := range *g.gnbs.Load() {
+			if gn != nil {
+				g.startSession(t, gn.num)
+			}
+		}
+	}
+}
+
+func (g *Gateway) startSession(t *target, slot uint32) {
+	if !t.slots[slot] {
+		t.slots[slot] = true
+		go g.runSession(t, slot)
+	}
+}
+
+// runSession opens the association of one slot of an AMF, serves it until it
+// ends, and tries again every ReconnectEvery while it is still needed.
+func (g *Gateway) runSession(t *target, slot uint32) {
 	for {
 		g.mu.Lock()
-		if !s.wanted {
-			delete(g.sessions, s.addr)
+		// [N2 conns 1229] Not needed: the AMF or the gNB is gone, or the AMF has
+		// no number (any more); then slot 0 reconnects and helloAck starts this one again.
+		if !t.wanted || !g.slotInUse(slot) || slot != 0 && !g.hasNumber(t.addr) {
+			delete(t.slots, slot)
+			if !t.wanted && len(t.slots) == 0 {
+				delete(g.targets, t.addr)
+			}
 			g.mu.Unlock()
-			log.Printf("AMF %s: left the instance table or is down; not reconnecting", s.addr)
+			if slot == 0 {
+				log.Printf("AMF %s: left the instance table or is down; not reconnecting", t.addr)
+			}
 			return
 		}
 		g.mu.Unlock()
-		c, err := g.cfg.Dial(s.addr)
+		t.dialing <- struct{}{}
+		c, err := g.cfg.Dial(t.addr)
+		<-t.dialing
 		if err != nil {
-			if !failing { // once per failure streak, not every second
-				log.Printf("AMF %s: connect failed: %v (retrying every %v)", s.addr, err, g.cfg.ReconnectEvery)
+			if !t.failing.Swap(true) { // once per failure streak, not every second
+				log.Printf("AMF %s: connect failed: %v (retrying every %v)", t.addr, err, g.cfg.ReconnectEvery)
 			}
-			failing = true
 		} else {
-			failing = false
-			g.serveAMF(s.addr, c)
+			t.failing.Store(false)
+			g.serveAMF(t.addr, slot, c)
 		}
 		time.Sleep(g.cfg.ReconnectEvery)
 	}
 }
 
-// attachAMF registers a new association and sends HELLO with the next unused
-// AMF number (plan 5.4). The number is consumed even if the AMF answers with
-// its own, so two AMFs connecting at once can never be offered the same one.
-func (g *Gateway) attachAMF(addr string, c Conn) (*amfConn, error) {
-	a := newAMFConn(addr, c, g.cfg.BacklogMax, &g.blDropped)
+// errNotNeeded: the gNB left, or the AMF was lost, while its association was
+// being opened. [N2 conns 1229]
+var errNotNeeded = errors.New("association not needed any more")
+
+// attachAMF registers a new association and sends HELLO (plan 5.4). The first one
+// of an AMF offers the next unused AMF number; it is consumed even if the AMF
+// answers with its own, so two AMFs connecting at once can never be offered the
+// same one. [N2 conns 1229] The later ones offer the number the AMF already has.
+func (g *Gateway) attachAMF(addr string, slot uint32, c Conn) (*amfConn, error) {
 	g.mu.Lock()
-	m := maps.Clone(*g.byAddr.Load())
-	m[addr] = a
-	g.byAddr.Store(&m)
-	suggest := g.nextAMF
-	g.nextAMF++
+	if slot != 0 && (!g.slotInUse(slot) || !g.hasNumber(addr)) {
+		g.mu.Unlock()
+		_ = c.Close()
+		return nil, errNotNeeded
+	}
+	p := (*g.byAddr.Load())[addr]
+	first := p == nil
+	if first {
+		p = &amf{addr: addr, suggest: g.nextAMF}
+		p.conns.Store(&[]atomic.Pointer[amfConn]{})
+		g.nextAMF++
+		m := maps.Clone(*g.byAddr.Load())
+		m[addr] = p
+		g.byAddr.Store(&m)
+	}
+	a := newAMFConn(p, slot, c, g.cfg.BacklogMax, &g.blDropped)
+	p.setConn(slot, a)
+	p.live++
+	suggest := p.suggest
+	if num := p.num.Load(); num != 0 {
+		suggest = num
+	}
 	g.mu.Unlock()
 
 	go g.runBacklog(c, &a.bl, g.shardSeq.Add(1))
@@ -437,33 +604,38 @@ func (g *Gateway) attachAMF(addr string, c Conn) (*amfConn, error) {
 	if err := c.Send(hello); err != nil {
 		return a, err
 	}
-	log.Printf("AMF %s: connected, HELLO suggests number %d", addr, suggest)
+	if first { // not one line per gNB
+		log.Printf("AMF %s: connected, HELLO suggests number %d", addr, suggest)
+	}
 	return a, nil
 }
 
 var errHello = errors.New("bad HELLO_ACK")
 
 // serveAMF is the downlink reader goroutine of one AMF association.
-func (g *Gateway) serveAMF(addr string, c Conn) {
-	a, err := g.attachAMF(addr, c)
+func (g *Gateway) serveAMF(addr string, slot uint32, c Conn) {
+	a, err := g.attachAMF(addr, slot, c)
+	if err == errNotNeeded {
+		return
+	}
 	if err != nil {
 		g.dropAMF(a, err)
 		return
 	}
 	warn := time.AfterFunc(g.cfg.HelloWarnAfter, func() {
 		if !a.up.Load() && !a.gone.Load() {
-			log.Printf("AMF %s: no HELLO_ACK after %v (does this AMF build speak the gateway frames?)", addr, g.cfg.HelloWarnAfter)
+			log.Printf("AMF %s, association %d: no HELLO_ACK after %v (does this AMF build speak the gateway frames?)", addr, slot, g.cfg.HelloWarnAfter)
 		}
 	})
 	defer warn.Stop()
 
 	shard := g.shardSeq.Add(1)
-	buf := make([]byte, maxMsg)
+	buf := make([]byte, maxFrame)
 	for {
 		m, rerr := c.Recv(buf)
 		if rerr != nil {
 			if rerr == sctpx.ErrTooBig {
-				log.Printf("AMF %s: message larger than %d bytes dropped", addr, maxMsg)
+				log.Printf("AMF %s: message larger than %d bytes dropped", addr, maxFrame)
 				continue
 			}
 			err = rerr
@@ -482,7 +654,7 @@ func (g *Gateway) serveAMF(addr string, c Conn) {
 		}
 		h, body, ok := lb.ParseFrameHdr(buf[:m.N])
 		if !ok {
-			g.put(shard, &rec{dir: dirDL, amf: int32(a.num.Load()), route: routeDrop, why: whyBadFrame, kin: m.KIn, rx: rx, amfUe: -1, ranUe: -1})
+			g.put(shard, &rec{dir: dirDL, amf: int32(a.amf.num.Load()), route: routeDrop, why: whyBadFrame, kin: m.KIn, rx: rx, amfUe: -1, ranUe: -1})
 			continue
 		}
 		switch h.Type {
@@ -503,21 +675,23 @@ func (g *Gateway) serveAMF(addr string, c Conn) {
 }
 
 // helloAck takes the AMF number the AMF uses (plan 5.4), replays the stored NG
-// Setup Requests to it, and from then on includes it in broadcasts. false: the
-// association must be closed.
+// Setup Requests of this association's gNBs to it, and from then on includes it
+// in broadcasts. false: the association must be closed. [N2 conns 1229] The
+// first one of an AMF also starts the AMF's other associations.
 func (g *Gateway) helloAck(a *amfConn, body []byte, shard uint64) bool {
+	p := a.amf
 	if len(body) < 4 {
-		log.Printf("AMF %s: HELLO_ACK of %d bytes", a.addr, len(body))
+		log.Printf("AMF %s: HELLO_ACK of %d bytes", p.addr, len(body))
 		return false
 	}
 	num := binary.BigEndian.Uint32(body)
 	if num == 0 {
-		log.Printf("AMF %s: HELLO_ACK with number 0", a.addr)
+		log.Printf("AMF %s: HELLO_ACK with number 0", p.addr)
 		return false
 	}
-	if cur := a.num.Load(); cur != 0 {
-		if cur != num {
-			log.Printf("AMF %s: second HELLO_ACK says %d, keeping %d", a.addr, num, cur)
+	if a.up.Load() {
+		if cur := p.num.Load(); cur != num {
+			log.Printf("AMF %s: second HELLO_ACK says %d, keeping %d", p.addr, num, cur)
 		}
 		return true
 	}
@@ -528,31 +702,44 @@ func (g *Gateway) helloAck(a *amfConn, body []byte, shard uint64) bool {
 	}
 	var todo []replay
 	g.mu.Lock()
-	if old := g.amfByNum(int(num)); old != nil && old != a {
+	cur := p.num.Load()
+	if cur != 0 && cur != num {
 		g.mu.Unlock()
-		log.Printf("AMF %s: HELLO_ACK claims number %d, which %s already has; closing", a.addr, num, old.addr)
+		log.Printf("AMF %s: HELLO_ACK says %d on association %d, but this AMF is number %d; closing", p.addr, num, a.slot, cur)
 		return false
 	}
-	a.num.Store(num)
-	if num >= g.nextAMF {
-		g.nextAMF = num + 1 // max known + 1; numbers are never handed out twice
+	if cur == 0 {
+		if old := g.amfByNum(int(num)); old != nil {
+			g.mu.Unlock()
+			log.Printf("AMF %s: HELLO_ACK claims number %d, which %s already has; closing", p.addr, num, old.addr)
+			return false
+		}
+		p.num.Store(num)
+		if num >= g.nextAMF {
+			g.nextAMF = num + 1 // max known + 1; numbers are never handed out twice
+		}
+		old := *g.amfs.Load()
+		s := make([]*amf, max(len(old), int(num)+1))
+		copy(s, old)
+		s[num] = p
+		g.amfs.Store(&s)
 	}
-	old := *g.amfs.Load()
-	s := make([]*amfConn, max(len(old), int(num)+1))
-	copy(s, old)
-	s[num] = a
-	g.amfs.Store(&s)
 	// Marked up and the stored requests taken under the same lock that guards
 	// storing them (uplink broadcast): a concurrent NG Setup is either in this
-	// snapshot or its broadcast already sees this AMF as up.
+	// snapshot or its broadcast sees this association as up, never both.
 	a.up.Store(true)
 	for _, gn := range *g.gnbs.Load() {
-		if gn != nil && gn.setupReq != nil {
+		if gn != nil && gn.setupReq != nil && g.slotOf(gn.num) == a.slot {
 			todo = append(todo, replay{gn.num, gn.setupReq})
 		}
 	}
+	if t := g.targets[p.addr]; t != nil && cur == 0 {
+		g.startSessions(t)
+	}
 	g.mu.Unlock()
-	log.Printf("AMF %s: is AMF number %d; replaying %d NG Setup Request(s)", a.addr, num, len(todo))
+	if cur == 0 { // not one line per gNB
+		log.Printf("AMF %s: is AMF number %d", p.addr, num)
+	}
 
 	for _, it := range todo {
 		f := make([]byte, lb.FrameHdrLen+len(it.req))
@@ -580,27 +767,38 @@ func (g *Gateway) helloAck(a *amfConn, body []byte, shard uint64) bool {
 
 // dropAMF forgets an association: no more messages go to it (they are dropped
 // and logged), its backlog is thrown away, and the socket is closed (plan 5.4).
+// [N2 conns 1229] Only the gNBs of this association lose the AMF; the AMF itself
+// is forgotten with its last association.
 func (g *Gateway) dropAMF(a *amfConn, err error) {
 	a.up.Store(false)
-	a.gone.Store(true)
+	if a.gone.Swap(true) {
+		return
+	}
+	p := a.amf
 	g.mu.Lock()
-	if (*g.byAddr.Load())[a.addr] == a {
+	p.setConn(a.slot, nil)
+	p.live--
+	last := p.live == 0
+	num := p.num.Load()
+	if last {
 		m := maps.Clone(*g.byAddr.Load())
-		delete(m, a.addr)
+		delete(m, p.addr)
 		g.byAddr.Store(&m)
+		if num != 0 {
+			s := append([]*amf(nil), *g.amfs.Load()...)
+			s[num] = nil
+			g.amfs.Store(&s)
+		}
 	}
-	num := a.num.Load()
-	if g.amfByNum(int(num)) == a {
-		old := *g.amfs.Load()
-		s := make([]*amfConn, len(old))
-		copy(s, old)
-		s[num] = nil
-		g.amfs.Store(&s)
-	}
+	expected := !g.slotInUse(a.slot) // its gNB left: removeGNB closed it and logged that
 	g.mu.Unlock()
 	lost := a.bl.kill()
 	_ = a.c.Close()
-	log.Printf("AMF %s (number %d) disconnected: %v; %d queued message(s) dropped", a.addr, num, err, lost)
+	if last {
+		log.Printf("AMF %s (number %d) disconnected: %v; %d queued message(s) dropped", p.addr, num, err, lost)
+	} else if !expected || lost > 0 {
+		log.Printf("AMF %s (number %d): association %d ended: %v; %d queued message(s) dropped", p.addr, num, a.slot, err, lost)
+	}
 }
 
 // ---- backlog (plan 5.6 P8) -------------------------------------------------------
@@ -712,8 +910,8 @@ func (b *backlog) kill() int {
 	return lost
 }
 
-// runBacklog is the writer goroutine of one peer's backlog: one per AMF and
-// [DL backlog 1221] one per gNB. It is idle (blocked on kick) unless the peer's
+// runBacklog is the writer goroutine of one peer's backlog: one per AMF
+// association and [DL backlog 1221] one per gNB. It is idle (blocked on kick) unless the peer's
 // send buffer filled up; the normal path never wakes it. Its blocking Send only
 // ever holds up messages to this one peer.
 func (g *Gateway) runBacklog(c Conn, bl *backlog, shard uint64) {

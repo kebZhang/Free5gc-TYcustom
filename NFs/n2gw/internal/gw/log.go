@@ -37,12 +37,14 @@ import (
 //
 //	{"nf":"N2GW","type":"summary","t":"...","ul":N,"dl":N,"drop":N,"queued":N,
 //	 "ring_dropped":N,"full_decode":N,"backlog_dropped":N,"backlog_max":{"1":0},
-//	 "gnb_backlog_dropped":N,"gnb_backlog_max":N,"gnbs":1,"amfs_up":2}
+//	 "gnb_backlog_dropped":N,"gnb_backlog_max":N,"gnbs":1,"amfs_up":2,"amf_conns":4}
 //
 // ul, dl, drop, queued count the records written since the previous summary;
 // ring_dropped (records lost because the ring was full), full_decode and
 // backlog_dropped are totals since the start; backlog_max is the longest
-// backlog of each AMF (by number) since the previous summary.
+// backlog of each AMF (by number) since the previous summary: [N2 conns 1229] of
+// any one of its associations. amfs_up: AMFs with a usable association;
+// amf_conns: usable associations to all AMFs, (gnbs + 1) x amfs_up with one per gNB.
 // [DL backlog 1221] gnb_backlog_dropped: downlink messages dropped because a
 // gNB's backlog was full, total since the start; gnb_backlog_max: the longest
 // backlog of any gNB since the previous summary. A downlink line with
@@ -275,12 +277,22 @@ func (g *Gateway) appendSummary(b []byte, now time.Time, c *counts) []byte {
 	b = append(b, `,"backlog_dropped":`...)
 	b = strconv.AppendUint(b, g.blDropped.Load(), 10)
 	b = append(b, `,"backlog_max":{`...)
-	up, first := 0, true
-	for num, a := range *g.amfs.Load() {
-		if a == nil {
+	up, conns, first := 0, 0, true
+	for num, p := range *g.amfs.Load() {
+		if p == nil {
 			continue
 		}
-		if a.up.Load() {
+		before, longest := conns, int64(0)
+		s := *p.conns.Load()
+		for i := range s {
+			if a := s[i].Load(); a != nil {
+				if a.up.Load() {
+					conns++
+				}
+				longest = max(longest, a.bl.max.Swap(0))
+			}
+		}
+		if conns > before {
 			up++
 		}
 		if !first {
@@ -290,7 +302,7 @@ func (g *Gateway) appendSummary(b []byte, now time.Time, c *counts) []byte {
 		b = append(b, '"')
 		b = strconv.AppendInt(b, int64(num), 10)
 		b = append(b, `":`...)
-		b = strconv.AppendInt(b, a.bl.max.Swap(0), 10)
+		b = strconv.AppendInt(b, longest, 10)
 	}
 	// [DL backlog 1221] one number over all gNBs, not one per gNB (there may be
 	// a thousand): the longest gNB backlog since the previous summary.
@@ -309,5 +321,7 @@ func (g *Gateway) appendSummary(b []byte, now time.Time, c *counts) []byte {
 	b = strconv.AppendInt(b, int64(gnbs), 10)
 	b = append(b, `,"amfs_up":`...)
 	b = strconv.AppendInt(b, int64(up), 10)
+	b = append(b, `,"amf_conns":`...)
+	b = strconv.AppendInt(b, int64(conns), 10)
 	return append(b, "}\n"...)
 }

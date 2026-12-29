@@ -43,7 +43,7 @@ var nonUEProc = func() (t [256]bool) {
 // first two NGAP bytes say what it is; the rest is forwarded without decoding
 // (plan 5.4).
 func (g *Gateway) downlink(a *amfConn, h lb.FrameHdr, msg []byte, kin, rx int64, shard uint64) {
-	num := a.num.Load()
+	num := a.amf.num.Load()
 	r := rec{dir: dirDL, gnb: h.GnbID, amf: int32(num), seq: h.Seq, kin: kin, rx: rx, amfUe: -1, ranUe: -1}
 	if h.UEKey != 0 {
 		r.amfUe = int64(h.UEKey) // the AMF puts the AMF UE NGAP ID there
@@ -64,8 +64,8 @@ func (g *Gateway) downlink(a *amfConn, h lb.FrameHdr, msg []byte, kin, rx int64,
 			// All AMFs share one GUAMI: forwarded, it would tell the gNB that
 			// every AMF is gone (E23). This AMF gets no new UEs from now on;
 			// messages of its UEs still reach it until the association ends.
-			if !a.exiting.Swap(true) {
-				log.Printf("AMF %s (number %d): AMF Status Indication swallowed; no new UEs for it", a.addr, num)
+			if !a.amf.exiting.Swap(true) {
+				log.Printf("AMF %s (number %d): AMF Status Indication swallowed; no new UEs for it", a.amf.addr, num)
 			}
 			r.route = routeSwallow
 		case ngapx.ProcOverloadStart, ngapx.ProcOverloadStop, ngapx.ProcAMFConfigurationUpdate:

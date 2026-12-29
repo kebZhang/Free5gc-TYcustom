@@ -20,6 +20,8 @@ set -euo pipefail
 # handle several instances per NF. Every other shipped file still comes from
 # cloudlab/K8s/ (K8S_DIR), which has to lie next to this checkout. To switch to a custom NF image afterwards, scp the tar to ~ on the
 # node and run there: ./deploy_newtar.sh <image.tar>
+# [LB 1228] The two LB tars (LB_TAG) and deploy_LB.sh are uploaded to ~ too, not run.
+# For 2 AMF + 3 UDM behind the N2 gateway run there afterwards: ./deploy_LB.sh
 # [deploy_newtar 1123] deploy.sh was renamed to deploy_newtar.sh.
 # ============================================================
 
@@ -51,7 +53,8 @@ PR_FILES=(
   # "${K8S_DIR}/PR_exe/packetrusher_nonagle_decimal_TrueTR"   # [OFF 1123] replaced by packetrusher_reg_Pdu_repdu_dereg_1123
   # "${K8S_DIR}/PR_exe/packetrusher_reg_Pdu_1121"             # [OFF 1123] replaced by packetrusher_reg_Pdu_repdu_dereg_1123
   # "${K8S_DIR}/PR_exe/packetrusher_reg_Pdu_repdu_dereg_1123" # [OFF 1217] replaced by the forceGC_1217 one
-  "${K8S_DIR}/PR_exe/packetrusher_reg_Pdu_repdu_dereg_nGnbnum_deregTRwait_forceGC_1217"   # the one entry_free5gc.sh runs: 1123 + --nGnb, --RegwaitDereg/--deregTR, /gc
+  # "${K8S_DIR}/PR_exe/packetrusher_reg_Pdu_repdu_dereg_nGnbnum_deregTRwait_forceGC_1217" # [OFF 1228] replaced by the aper110_1223 one
+  "${K8S_DIR}/PR_exe/packetrusher_reg_Pdu_repdu_dereg_nGnbnum_deregTRwait_forceGC_aper110_1223"   # the one entry_free5gc.sh runs (with GOGC=off): forceGC_1217 built with aper v1.1.0
   "${K8S_DIR}/rename_PR.sh"                                 # renames the two PR result files
   "${K8S_DIR}/force_gc_PR.sh"                               # [forceGC 1217] one forced GC in the running PacketRusher, run inside the pod
 )
@@ -95,12 +98,21 @@ AUTOSCALER_FILES=(                # -> remote ~/autoscaler
   "${K8S_DIR}/Autoscaler_shell/rename_ASlog.sh"   # [ASlog 1218] ~/autoscaler/rename_ASlog.sh <RQ> <UE>: save one run's autoscaler logs
 )
 
+# [LB 1228] Images of the LB version (Step 3.5): uploaded to ~, loaded by ~/deploy_LB.sh.
+# Both must come from the same build. LB_TAG is injected into ~/deploy_LB.sh (Step 3.6).
+LB_TAG="NF1HTTP_alllogs_LB_1222v1"
+LB_TARS=(                         # -> remote ~
+  "${K8S_DIR}/Free5gc_docker_images/Load_Balance/free5gc-custom-v4.2.2-${LB_TAG}.tar"
+  "${K8S_DIR}/Free5gc_docker_images/Load_Balance/free5gc-autoscaler-${LB_TAG}.tar"
+)
+
 # Experiment tools (Step 3.5): uploaded to the node, not run.
 HOME_FILES=(                      # -> remote ~
   "${AS_DIR}/deploy/reset_autoscaler.sh"   # [AS 1216] instance.initial instances, initial connections and GOMAXPROCS again, between two runs; [LB reset 1221] with lb.enabled also a fresh UPF + SMF, SMF index from 0
   "${AS_DIR}/deploy/force_gctuner_gc_1218.sh"   # [GCT 1218] gctuner back to before the autoscaler ran (tuners off, GOGC back, one GC), between two runs
   "${SCRIPT_DIR}/restart_free5gc.sh"   # [LB 1221] this folder's; [restart 1216] ordered restart of every NF (UPF, NRF, others), image and UE data kept; [LB reset 1221] with lb.enabled the controller is paused so the new SMF gets index 0
   "${K8S_DIR}/Deploy_Update_Free5gc/deploy_newtar.sh"   # ./deploy_newtar.sh <image.tar>: load + helm upgrade + ordered restart (Step 3.6 injects params) [deploy_newtar 1123]
+  "${SCRIPT_DIR}/deploy_LB.sh"         # [LB 1228] ./deploy_LB.sh: LB_TARS with 2 AMF + 3 UDM, controller and N2 gateway (Step 3.6 injects params)
   "${K8S_DIR}/Deploy_Update_Free5gc/Update_opengctrace_Max128_GCon.sh"     # [Update scripts 1123] every NF GOMAXPROCS=128 (nproc if less) + gctrace, GC default; ordered restart + per-NF check. [AS 1217] start values of the autoscaler
   "${K8S_DIR}/Deploy_Update_Free5gc/Update_opengctrace_AMF128UDR128_32_GCon.sh"   # [AS 1216] amf, udr 128 (or nproc if less) / others 32 + gctrace (the autoscaler's start values until 12-17)
   "${K8S_DIR}/Deploy_Update_Free5gc/Update_opengctrace_Max12832_GCon.sh"   # [Update scripts 1123] amf 128 / others 32 + gctrace, GC default; same restart + check
@@ -122,7 +134,7 @@ HOME_FILES=(                      # -> remote ~
 COLLECT_DIR="/local/free5gcLog"   # also the collect script's default OUTDIR
 COLLECT_DIR_FILES=(               # -> remote ${COLLECT_DIR}
   "${K8S_DIR}/collect_HTTPDBAMFlog_AMFdetail0723_Free5gc.sh"
-  "${SCRIPT_DIR}/collect_HTTPDBAMFPFCPlog_Free5gc_1122.sh"   # [LB 1221] this folder's: every pod of an NF, + the LB logs; images built from 1122 on: + SMF HTTP_log, SMF/UPF PFCP_log
+  "${SCRIPT_DIR}/collect_HTTPDBAMFPFCPlog_Free5gc_1222.sh"   # [LB 1221] this folder's: every pod of an NF, + the LB logs; images built from 1122 on: + SMF HTTP_log, SMF/UPF PFCP_log
   "${SCRIPT_DIR}/rename.sh"       # [LB 1221] this folder's: + the LB logs; renames the collected logs in place
 )
 
@@ -366,7 +378,7 @@ done
 #   needs the server's expand-path extension in SFTP mode.
 echo "[3/9] Local: upload deploy / trace / delete / force-GC / latency-move / gctrace+noGC values / log-collect / rename scripts (staged only, not run)"
 REMOTE_TOOLS=""
-for file in "${HOME_FILES[@]}" "${COLLECT_DIR_FILES[@]}" "${AUTOSCALER_FILES[@]}"; do
+for file in "${HOME_FILES[@]}" "${COLLECT_DIR_FILES[@]}" "${AUTOSCALER_FILES[@]}" "${LB_TARS[@]}"; do
   if [ ! -f "$file" ]; then
     echo "ERROR: File not found: $file"
     exit 1
@@ -388,6 +400,10 @@ for file in "${AUTOSCALER_FILES[@]}"; do
 done
 run_remote "chmod +x ${REMOTE_TOOLS}"
 run_remote "ls -l ${REMOTE_TOOLS}"
+echo "[3/9] Local: upload the two LB image tars to ~ (about 490 MB)"   # [LB 1228]
+for file in "${LB_TARS[@]}"; do
+  scp -i "$SSH_KEY" "$file" "${REMOTE_HOST}:"
+done
 
 # 3.6 Point the uploaded deploy_newtar.sh at this setup's namespace / chart dir (it
 #   derives the chart dir and the staged create_free5gc_UE.sh from WORK_DIR) and
@@ -396,6 +412,8 @@ echo "[3/9] Remote: inject NAMESPACE / WORK_DIR / UE range into ~/deploy_newtar.
 run_remote "sed -i 's|^NAMESPACE=.*|NAMESPACE=\"${NAMESPACE}\"|; s|^WORK_DIR=.*|WORK_DIR=\"${WORK_DIR}\"|' ~/deploy_newtar.sh"
 run_remote "sed -i 's|^UE_START_IMSI=.*|UE_START_IMSI=\"${UE_START_IMSI}\"|; s|^UE_END_IMSI=.*|UE_END_IMSI=\"${NEWTAR_UE_END_IMSI}\"|' ~/deploy_newtar.sh"
 run_remote "grep -n '^NAMESPACE=\\|^WORK_DIR=\\|^UE_START_IMSI=\\|^UE_END_IMSI=' ~/deploy_newtar.sh"
+run_remote "sed -i 's|^NAMESPACE=.*|NAMESPACE=\"${NAMESPACE}\"|; s|^WORK_DIR=.*|WORK_DIR=\"${WORK_DIR}\"|; s|^LB_TAG=.*|LB_TAG=\"${LB_TAG}\"|' ~/deploy_LB.sh"   # [LB 1228]
+run_remote "grep -n '^NAMESPACE=\\|^WORK_DIR=\\|^LB_TAG=' ~/deploy_LB.sh"
 
 # ===================
 # Step 4: Deploy our own MongoDB (mongo:6), service name free5gc-mongodb
@@ -601,7 +619,8 @@ done
 
 # [OFF 1123] old exes no longer shipped:
 # run_remote "kubectl exec -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- chmod +x ${PR_POD_PATH}entry_free5gc.sh ${PR_POD_PATH}packetrusher_nonagle_decimal_TrueTR ${PR_POD_PATH}packetrusher_reg_Pdu_1121 ${PR_POD_PATH}rename_PR.sh"
-run_remote "kubectl exec -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- chmod +x ${PR_POD_PATH}entry_free5gc.sh ${PR_POD_PATH}packetrusher_reg_Pdu_repdu_dereg_nGnbnum_deregTRwait_forceGC_1217 ${PR_POD_PATH}rename_PR.sh ${PR_POD_PATH}force_gc_PR.sh"
+# [OFF 1228] run_remote "kubectl exec -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- chmod +x ${PR_POD_PATH}entry_free5gc.sh ${PR_POD_PATH}packetrusher_reg_Pdu_repdu_dereg_nGnbnum_deregTRwait_forceGC_1217 ${PR_POD_PATH}rename_PR.sh ${PR_POD_PATH}force_gc_PR.sh"
+run_remote "kubectl exec -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- chmod +x ${PR_POD_PATH}entry_free5gc.sh ${PR_POD_PATH}packetrusher_reg_Pdu_repdu_dereg_nGnbnum_deregTRwait_forceGC_aper110_1223 ${PR_POD_PATH}rename_PR.sh ${PR_POD_PATH}force_gc_PR.sh"
 run_remote "kubectl exec -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- ls -lh ${PR_POD_PATH}"
 
 echo "[10/12] Copied free5gc-PR-config.yaml and entry_free5gc.sh into ${PR_POD_NAME}:${PR_POD_PATH}"
@@ -662,5 +681,7 @@ echo "  kubectl exec -it -n ${PR_POD_NAMESPACE} ${PR_POD_NAME} -- bash"
 echo "  cd ${PR_POD_PATH} && ./entry_free5gc.sh"
 echo "To switch the NFs to a custom image: scp the tar to ~ on the node, then there:"
 echo "  ./deploy_newtar.sh <image.tar>"
+echo "Or the load balancer version, 2 AMF + 3 UDM (tars already in ~):"   # [LB 1228]
+echo "  ./deploy_LB.sh"
 echo "Then set GOMAXPROCS / gctrace (also restarts every NF and checks it):"
 echo "  ./Update_opengctrace_Max128_GCon.sh      (or ./Update_opengctrace_Max12832_GCon.sh)"
