@@ -14,7 +14,7 @@ set -euo pipefail
 # ============================================================
 NAMESPACE="free5gc"
 WORK_DIR="/local/free5gc/gradiant-free5gc"
-LB_TAG="NF1HTTP_alllogs_LB_1222v1"   # both tars must come from the same build
+LB_TAG="NF1HTTP_alllogs_LB_GWAMF1k_timer_1230v2"   # both tars must come from the same build
 INSTANCES="{default: 1, AMF: 2, UDM: 3, UDR: 2}"   # instances per NF
 INSTANCE_MAX=3                             # not below the largest number in INSTANCES
 HTTP_CONNS=8                               # connections per NF pair

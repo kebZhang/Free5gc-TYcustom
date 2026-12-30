@@ -28,7 +28,7 @@ set -euo pipefail
 # ===================
 # Config (edit here)
 # ===================
-REMOTE_HOST="Tianyang@clnode114.clemson.cloudlab.us"
+REMOTE_HOST="Tianyang@clnode160.clemson.cloudlab.us"
 #REMOTE_HOST="Tianyang@amd247.utah.cloudlab.us"
 SSH_KEY="/home/tyz/.ssh/cloudlab"
 
@@ -100,7 +100,7 @@ AUTOSCALER_FILES=(                # -> remote ~/autoscaler
 
 # [LB 1228] Images of the LB version (Step 3.5): uploaded to ~, loaded by ~/deploy_LB.sh.
 # Both must come from the same build. LB_TAG is injected into ~/deploy_LB.sh (Step 3.6).
-LB_TAG="NF1HTTP_alllogs_LB_1222v1"
+LB_TAG="NF1HTTP_alllogs_LB_GWAMF1k_timer_1230v2"
 LB_TARS=(                         # -> remote ~
   "${K8S_DIR}/Free5gc_docker_images/Load_Balance/free5gc-custom-v4.2.2-${LB_TAG}.tar"
   "${K8S_DIR}/Free5gc_docker_images/Load_Balance/free5gc-autoscaler-${LB_TAG}.tar"

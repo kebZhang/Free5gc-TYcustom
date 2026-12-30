@@ -300,7 +300,8 @@ func (s *UEScheduler) DispatchTask(task Task) bool {
 
 // markWorkerUsed records that worker idx has handled at least one task. The
 // first time a given worker is used, the distinct-used count is incremented and
-// the new total is written to worker_num.txt. This makes the file reflect the
+// the new total is written to worker_num.txt ([OFF 1230]: the write is off, see
+// below; the count is kept in memory only). This made the file reflect the
 // peak number of workers actually exercised during a run (e.g. how many of the
 // pool PacketRusher's registrations end up spreading across). Subsequent hits on
 // an already-counted worker are a single atomic load and do no I/O.
@@ -309,7 +310,12 @@ func (s *UEScheduler) markWorkerUsed(idx int) {
 		used := atomic.AddInt32(&s.usedCount, 1)
 		logger.NgapLog.Infof("NGAP worker %d used for the first time; %d/%d workers now in use",
 			idx, used, s.numWorkers)
-		s.writeUsedWorkerCount(int(used))
+		// [OFF 1230] This wrote /tmp/worker_num.txt synchronously, before the message
+		// was handed to its worker. Behind the N2 gateway messages are hashed by UE, so
+		// ~6500 first uses per AMF fall inside a 10,000-UE registration run (without the
+		// gateway: one per gNB, at NG Setup), and a slow disk held them for 100-300 ms.
+		// UsedWorkerCount() still counts; uncomment to get the file back.
+		// s.writeUsedWorkerCount(int(used))
 	}
 }
 
