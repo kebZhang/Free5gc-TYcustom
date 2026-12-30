@@ -187,14 +187,11 @@ func SendAuthenticationRequest(ue *context.RanUe) {
 	}
 
 	isNasMsgSent = true
-	// AMF_log: mark the downlink NAS type on this UE's worker trace so the SCTP
-	// write time is recorded in ngap message SendToRanUe (asynchronous; never
-	// blocks the send path). No goroutine-local map / lock.
-	if accesslog.Enabled {
-		amfUe.WorkerTrace.SetDLNas("AuthenticationRequest", dlUeID(amfUe))
-	}
-	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
-
+	// [T3560 race 1230] The timer is created before the request is sent. With the N2
+	// gateway the first message of a UE and its later ones run on different workers,
+	// so the answer can be handled before this function returns. When the request was
+	// sent first, StopT3560 then found no timer, the timer created afterwards was
+	// never stopped, and after its last retry it removed the registered UE.
 	if context.GetSelf().T3560Cfg.Enable {
 		cfg := context.GetSelf().T3560Cfg
 		amfUe.GmmLog.Infof("Start T3560 timer")
@@ -215,6 +212,14 @@ func SendAuthenticationRequest(ue *context.RanUe) {
 			gmm_common.RemoveAmfUe(amfUe, false)
 		})
 	}
+
+	// AMF_log: mark the downlink NAS type on this UE's worker trace so the SCTP
+	// write time is recorded in ngap message SendToRanUe (asynchronous; never
+	// blocks the send path). No goroutine-local map / lock.
+	if accesslog.Enabled {
+		amfUe.WorkerTrace.SetDLNas("AuthenticationRequest", dlUeID(amfUe))
+	}
+	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 }
 
 func SendServiceAccept(amfUe *context.AmfUe, anType models.AccessType,
@@ -481,13 +486,7 @@ func SendSecurityModeCommand(ue *context.RanUe, accessType models.AccessType, ea
 	}
 
 	isNasMsgSent = true
-	// AMF_log: mark the downlink NAS type on this UE's worker trace so the SCTP
-	// write time is recorded in ngap message SendToRanUe. No goroutine-local map.
-	if accesslog.Enabled {
-		amfUe.WorkerTrace.SetDLNas("SecurityModeCommand", dlUeID(amfUe))
-	}
-	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
-
+	// [T3560 race 1230] Timer first, then send: see SendAuthenticationRequest.
 	if context.GetSelf().T3560Cfg.Enable {
 		cfg := context.GetSelf().T3560Cfg
 		amfUe.GmmLog.Infof("Start T3560 timer")
@@ -506,6 +505,13 @@ func SendSecurityModeCommand(ue *context.RanUe, accessType models.AccessType, ea
 			gmm_common.RemoveAmfUe(amfUe, false)
 		})
 	}
+
+	// AMF_log: mark the downlink NAS type on this UE's worker trace so the SCTP
+	// write time is recorded in ngap message SendToRanUe. No goroutine-local map.
+	if accesslog.Enabled {
+		amfUe.WorkerTrace.SetDLNas("SecurityModeCommand", dlUeID(amfUe))
+	}
+	ngap_message.SendDownlinkNasTransport(ue, nasMsg, nil)
 }
 
 func SendDeregistrationRequest(ue *context.RanUe, accessType uint8, reRegistrationRequired bool, cause5GMM uint8) {

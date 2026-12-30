@@ -40,6 +40,13 @@ const (
 // no goroutine can stay stuck on a dead association forever.
 const sendTimeout = time.Second
 
+// listenBacklog is how many associations may wait for Accept. When it is full the
+// kernel refuses the next one (ABORT), and PacketRusher exits on the first refused
+// gNB: with 128 about 200-300 of 1000 gNBs got in, because every gNB also opens an
+// association to each AMF and Accept falls behind while they start. The kernel
+// lowers it to net.core.somaxconn (4096 by default). [N2 backlog 1230]
+const listenBacklog = 4096
+
 // oobWords sizes the reused control buffer: SCM_TIMESTAMPNS (32 B) plus
 // SCTP_SNDRCV (48 B) need 80 B; 256 B leaves room. Kept as uint64 so that the
 // cmsghdr casts below are aligned.
@@ -329,7 +336,7 @@ func Listen(addr string, o Options) (*Listener, error) {
 		unix.Close(fd)
 		return nil, fmt.Errorf("bind %s: %w", addr, err)
 	}
-	if err := unix.Listen(fd, 128); err != nil {
+	if err := unix.Listen(fd, listenBacklog); err != nil { // [N2 backlog 1230] was 128
 		unix.Close(fd)
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
